@@ -9,6 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{call, hash, read_reply, sign, unix_now};
@@ -110,6 +111,10 @@ fn has_strace() -> bool {
 
 /// Starts a server with its calls written to `trace`.
 fn start(dir: &Path, trace: &Path, settings: &[(&str, &str)]) -> (Child, TcpStream) {
+    // A process that another test starts holds a copy of our listener for a
+    // moment. We could connect to that instead of the server.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = free.local_addr().unwrap();
     drop(free);
@@ -131,6 +136,7 @@ fn start(dir: &Path, trace: &Path, settings: &[(&str, &str)]) -> (Child, TcpStre
         .envs(settings.iter().copied())
         .spawn()
         .unwrap();
+    drop(one_at_a_time);
     (server, connect(addr))
 }
 
