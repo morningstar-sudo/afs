@@ -189,7 +189,7 @@ impl Server {
     {
         // With SO_REUSEPORT a second server would start without an error and
         // take half of our clients. Without it, this bind fails.
-        drop(std::net::TcpListener::bind(cfg.addr)?);
+        check_free(cfg.addr)?;
         let cores = core_affinity::get_core_ids().unwrap_or_default();
         let pin = cfg.workers <= cores.len();
         let (finished_tx, finished) = mpsc::channel();
@@ -397,6 +397,20 @@ impl Worker {
         })
         .detach();
     }
+}
+
+/// Fails if another server uses the address. This does not listen on it: a
+/// client could connect, and would lose its connection right away.
+fn check_free(addr: SocketAddr) -> io::Result<()> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt};
+    let family = match addr {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
+    };
+    let socket = socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+    // Old connections that are still closing do not count.
+    sockopt::set_socket_reuseaddr(&socket, true)?;
+    Ok(bind(&socket, &addr)?)
 }
 
 async fn listen(addr: SocketAddr) -> io::Result<TcpListener> {

@@ -115,7 +115,7 @@ fn start(dir: &Path, trace: &Path, settings: &[(&str, &str)]) -> (Child, TcpStre
     drop(free);
     let server = Command::new("strace")
         .args(["-f", "-y", "-s", "40", "-e"])
-        .arg("trace=fdatasync,fsync,linkat,link,pwrite64,sendto,write,renameat2,unlink")
+        .arg("trace=listen,fdatasync,fsync,linkat,link,pwrite64,sendto,write,renameat2,unlink")
         .arg("-o")
         .arg(trace)
         .arg(env!("CARGO_BIN_EXE_afs"))
@@ -256,6 +256,9 @@ fn answers_come_after_syncs() {
     for (lines, steps) in marks.windows(2).zip(steps) {
         assert_order(&calls, lines[0]..lines[1], steps);
     }
+    // A listener that is closed again would reset the clients that found it.
+    let listeners = calls.iter().filter(|c| c.text.starts_with("listen("));
+    assert_eq!(listeners.count(), 1);
     // The first segment has its content on disk before it gets its name.
     assert_order(
         &calls,
