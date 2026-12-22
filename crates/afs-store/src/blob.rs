@@ -85,20 +85,58 @@ pub(crate) async fn publish(
     }
     // Our own descriptor, which stays open even if the caller goes away.
     let fd = file.as_fd().try_clone_to_owned()?;
-    let (root, dir, path) = (root.to_owned(), dir(root, id), path(root, id));
+    let root = root.to_owned();
     blocking(move || {
         if new_dir {
-            fs::create_dir_all(&dir)?;
-            if let Some(stream_dir) = dir.parent().filter(|_| sync) {
-                sync_dir(stream_dir)?;
-                sync_dir(&root)?;
-            }
+            create_dir(&root, id, sync)?;
         }
         let unnamed = format!("/proc/self/fd/{}", fd.as_raw_fd());
-        linkat(CWD, unnamed, CWD, path, AtFlags::SYMLINK_FOLLOW)?;
-        if sync { sync_dir(&dir) } else { Ok(()) }
+        let flags = AtFlags::SYMLINK_FOLLOW;
+        linkat(CWD, unnamed, CWD, path(&root, id), flags)?;
+        if sync {
+            sync_dir(&dir(&root, id))
+        } else {
+            Ok(())
+        }
     })
     .await
+}
+
+fn create_dir(root: &Path, id: u64, sync: bool) -> io::Result<()> {
+    let dir = dir(root, id);
+    fs::create_dir_all(&dir)?;
+    if let Some(stream_dir) = dir.parent().filter(|_| sync) {
+        sync_dir(stream_dir)?;
+        sync_dir(root)?;
+    }
+    Ok(())
+}
+
+/// Gives each blob a second ID, as from the first of a pair to the second.
+/// Blobs never change, so there is no need for a second copy of the content.
+pub(crate) fn link(root: &Path, ids: &[(u64, u64)], sync: bool) -> io::Result<()> {
+    let mut dirs: Vec<u64> = ids.iter().map(|(_, new)| *new).collect();
+    dirs.dedup_by_key(|id| dir_number(*id));
+    for id in &dirs {
+        create_dir(root, *id, sync)?;
+    }
+    for (old, new) in ids {
+        let (old, new) = (path(root, *old), path(root, *new));
+        match fs::hard_link(&old, &new) {
+            // A file can only have so many names.
+            Err(e) if e.kind() == io::ErrorKind::TooManyLinks => {
+                fs::copy(&old, &new)?;
+                if sync {
+                    fs::File::open(&new)?.sync_data()?;
+                }
+            }
+            result => result?,
+        }
+    }
+    for id in dirs.iter().filter(|_| sync) {
+        sync_dir(&dir(root, *id))?;
+    }
+    Ok(())
 }
 
 /// Deletes a blob. One that is gone already is fine.

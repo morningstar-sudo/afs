@@ -2,23 +2,31 @@
 #![forbid(unsafe_code)]
 
 mod blob;
+mod clean;
 mod index;
 mod locks;
 mod log;
+mod multipart;
 mod record;
 mod recover;
 mod segment;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_clean;
+#[cfg(test)]
+mod tests_multipart;
+mod trash;
 
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
 pub use index::{ListPage, ListQuery};
-pub use record::{Checksum, ETag, ObjectMeta};
-pub use store::{Bucket, NewMeta, Object, Options, Store, StoreWorker, Upload};
+pub use multipart::NewPart;
+pub use record::{Checksum, ChecksumKind, ETag, ObjectMeta, PartMeta, UploadMeta};
+pub use store::{Bucket, NewMeta, Object, Options, Piece, Store, StoreWorker, Upload};
 
 #[derive(Debug)]
 pub enum Error {
@@ -39,6 +47,8 @@ pub enum Error {
     BucketExists,
     BucketNotEmpty,
     NoSuchBucket,
+    /// It never began, or it was completed or aborted.
+    NoSuchUpload,
     /// The condition given to a write was not met.
     ConditionFailed,
 }
@@ -57,6 +67,7 @@ impl fmt::Display for Error {
             Error::BucketExists => f.write_str("the bucket exists"),
             Error::BucketNotEmpty => f.write_str("the bucket is not empty"),
             Error::NoSuchBucket => f.write_str("no such bucket"),
+            Error::NoSuchUpload => f.write_str("no such upload"),
             Error::ConditionFailed => f.write_str("the condition was not met"),
         }
     }

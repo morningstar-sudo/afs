@@ -15,19 +15,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use event_listener::Event;
+use event_listener::{Event, Listener};
 use rocksdb::WriteBatch;
 
 use crate::Error;
+use crate::index::Replaced;
 use crate::index::{self, Index};
-use crate::record::{Location, ObjectMeta, Op, encode};
-use crate::recover::{Applied, Position, StreamEnd};
+use crate::record::{Op, Place, encode};
+use crate::recover::{Applied, LogEnd, Position};
 use crate::segment::{self, DATA_START};
 
 #[derive(Clone)]
 pub(crate) struct LogConfig {
     pub dir: PathBuf,
-    pub stream: u16,
     pub segment_size: u32,
     pub sync: bool,
 }
@@ -71,6 +71,8 @@ struct Group {
     generation: u32,
     bytes: Vec<u8>,
     batch: WriteBatch,
+    /// By how much this changes the bytes of the log that are needed.
+    live: i64,
     last_seq: u64,
     /// The space that the last record takes.
     last_len: u32,
@@ -88,6 +90,17 @@ struct Done {
 pub(crate) struct Commit(Arc<Done>);
 
 impl Commit {
+    /// Like `wait`, for threads that may block.
+    pub fn wait_blocking(self) {
+        while !self.0.set.load(Ordering::Acquire) {
+            let listener = self.0.event.listen();
+            if self.0.set.load(Ordering::Acquire) {
+                break;
+            }
+            listener.wait();
+        }
+    }
+
     pub async fn wait(self) {
         while !self.0.set.load(Ordering::Acquire) {
             let listener = self.0.event.listen();
@@ -100,10 +113,10 @@ impl Commit {
 }
 
 impl Log {
-    /// Goes on after `end`, or begins a new stream.
+    /// Goes on after `end`, or begins a new log.
     pub fn open(
         config: LogConfig,
-        end: Option<StreamEnd>,
+        end: Option<LogEnd>,
         index: Arc<Index>,
         next_seq: Arc<AtomicU64>,
     ) -> io::Result<Log> {
@@ -112,7 +125,7 @@ impl Log {
         let mut file = None;
         let (next, generation) = match end {
             Some(end) => {
-                let path = segment::path(&config.dir, config.stream, end.position.segment);
+                let path = segment::path(&config.dir, end.position.segment);
                 file = Some(File::options().write(true).open(path)?);
                 (end.position, end.generation)
             }
@@ -151,9 +164,8 @@ impl Log {
         });
         let start = |name: &str, f: Box<dyn FnOnce(Arc<Shared>) + Send>| {
             let shared = shared.clone();
-            let name = format!("{name}-{}", shared.config.stream);
             std::thread::Builder::new()
-                .name(name)
+                .name(name.to_owned())
                 .spawn(move || f(shared))
         };
         let threads = vec![
@@ -166,14 +178,13 @@ impl Log {
         Ok(Log { shared, threads })
     }
 
-    /// Queues a record. `op` receives its number. `old` is the object that it
-    /// replaces or deletes. `after` runs once the index has the change, even if
+    /// Queues a record. `op` receives its number. `after` runs once the index has the change, even if
     /// nobody waits for the commit any more: locks belong in there.
     pub fn append(
         &self,
         op: impl FnOnce(u64) -> Op,
         inline: &[u8],
-        old: Option<&ObjectMeta>,
+        replaced: &Replaced,
         after: impl FnOnce() + Send + 'static,
     ) -> Commit {
         let config = &self.shared.config;
@@ -219,16 +230,17 @@ impl Log {
         }
         let group = state.queue.back_mut().expect("a group was added");
         assert!(!group.bytes.is_empty(), "a record is larger than a segment");
-        let location = Location {
-            stream: config.stream,
+        let end = group.start.offset + group.bytes.len() as u32;
+        let place = Place {
             segment: state.next.segment,
-            offset: state.next.offset + data_at,
+            offset: state.next.offset,
+            len: end - state.next.offset,
+            data_at,
         };
-        index::apply(&mut group.batch, &op, location, old);
+        group.live += index::apply(&mut group.batch, &op, place, replaced);
         group.after.push(Box::new(after));
         group.last_seq = seq;
-        let end = group.start.offset + group.bytes.len() as u32;
-        group.last_len = end - state.next.offset;
+        group.last_len = place.len;
         let commit = Commit(group.done.clone());
         state.next.offset = end;
         // Early enough, but not before it is likely to be needed.
@@ -248,6 +260,11 @@ impl Log {
             let woken = self.shared.idle.wait(state);
             state = woken.unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// The segment that the next record goes to, most likely.
+    pub fn current_segment(&self) -> u32 {
+        self.shared.state().next.segment
     }
 
     #[cfg(test)]
@@ -289,6 +306,7 @@ impl Group {
             generation,
             bytes: Vec::new(),
             batch: WriteBatch::default(),
+            live: 0,
             last_seq: 0,
             last_len: 0,
             after: Vec::new(),
@@ -322,16 +340,12 @@ impl Shared {
 
     fn prepare_segments(&self, orders: &Receiver<(u32, u32)>, ready: &Sender<File>) {
         let LogConfig {
-            dir,
-            stream,
-            segment_size,
-            ..
+            dir, segment_size, ..
         } = &self.config;
         for (number, generation) in orders {
             let mut failed = 0;
             let file = loop {
-                match segment::prepare(dir, *stream, number, generation, *segment_size, &self.hurry)
-                {
+                match segment::prepare(dir, number, generation, *segment_size, &self.hurry) {
                     Ok(file) => break file,
                     // Most likely the disk is full, which may pass. Writes wait
                     // for it, and nothing is lost.
@@ -353,7 +367,7 @@ impl Shared {
 
 struct Writer {
     segment: u32,
-    /// The current segment. The first one of a stream may not be there yet.
+    /// The current segment. The first one ever may not be there yet.
     file: Option<File>,
     spares: Receiver<File>,
 }
@@ -370,7 +384,7 @@ impl Writer {
         }
     }
 
-    fn write(&mut self, shared: &Shared, mut group: Group) -> Result<(), Error> {
+    fn write(&mut self, shared: &Shared, group: Group) -> Result<(), Error> {
         let config = &shared.config;
         let end = Position {
             segment: group.start.segment,
@@ -387,7 +401,7 @@ impl Writer {
                 Error::Io(io::Error::other("the thread that makes segments is gone"))
             })?;
             shared.hurry.store(false, Ordering::Relaxed);
-            segment::name(&config.dir, config.stream, group.start.segment)?;
+            segment::name(&config.dir, group.start.segment)?;
             self.file = Some(spare);
             self.segment = group.start.segment;
         }
@@ -403,8 +417,7 @@ impl Writer {
             seq: group.last_seq,
             len: group.last_len,
         };
-        index::set_position(&mut group.batch, config.stream, last);
-        shared.index.write(group.batch)?;
+        shared.index.advance(group.batch, last, group.live)?;
         shared.index.checkpoint_after(group.bytes.len() as u64)?;
         for f in group.after {
             f();
@@ -420,14 +433,12 @@ mod tests {
     use super::*;
     use crate::record::tests::put;
     use crate::recover::replay;
-    use std::collections::BTreeMap;
 
     const SIZE: u32 = 64 * 1024;
 
-    fn log(dir: &std::path::Path, end: Option<StreamEnd>) -> Log {
+    fn log(dir: &std::path::Path, end: Option<LogEnd>) -> Log {
         let config = LogConfig {
             dir: dir.join("log"),
-            stream: 2,
             segment_size: SIZE,
             sync: true,
         };
@@ -438,7 +449,12 @@ mod tests {
 
     fn append(log: &Log) -> Commit {
         let data = [b'x'; 1000];
-        log.append(|n| put(&n.to_le_bytes(), 1000), &data, None, || {})
+        log.append(
+            |n| put(&n.to_le_bytes(), 1000),
+            &data,
+            &Replaced::default(),
+            || {},
+        )
     }
 
     #[test]
@@ -458,14 +474,15 @@ mod tests {
         let index = log.shared.index.clone();
         drop(log);
         let mut seen = vec![];
-        let ends = replay(&dir.path().join("log"), &BTreeMap::new(), SIZE, |r| {
+        let end = replay(&dir.path().join("log"), None, SIZE, |r| {
             seen.push(r.seq);
             Ok(())
         })
         .unwrap();
         assert!(seen.iter().copied().eq(1..=256));
-        assert!(ends[&2].position.segment >= 4);
-        assert_eq!(index.positions().unwrap()[&2].end, ends[&2].position);
+        let end = end.unwrap().position;
+        assert!(end.segment >= 4);
+        assert_eq!(index.position().unwrap().unwrap().end, end);
         let mut names = std::fs::read_dir(dir.path().join("log")).unwrap();
         assert!(names.all(|n| n.unwrap().path().extension().unwrap() == "seg"));
     }
@@ -478,11 +495,11 @@ mod tests {
             append(&log);
         }
         log.drain();
-        let seq = |log: &Log| log.shared.index.positions().unwrap()[&2].seq;
+        let seq = |log: &Log| log.shared.index.position().unwrap().unwrap().seq;
         assert_eq!(seq(&log), 200);
         append(&log);
         let index = log.shared.index.clone();
         drop(log);
-        assert_eq!(index.positions().unwrap()[&2].seq, 201);
+        assert_eq!(index.position().unwrap().unwrap().seq, 201);
     }
 }

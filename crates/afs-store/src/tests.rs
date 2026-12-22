@@ -6,15 +6,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::*;
 
-fn options(dir: &Path) -> Options {
+pub fn options(dir: &Path) -> Options {
     Options {
         meta_cache: 8 << 20,
         segment_size: 1 << 20,
+        clean: false,
         ..Options::new(dir)
     }
 }
 
-fn new_meta(tag: u8) -> NewMeta {
+pub fn new_meta(tag: u8) -> NewMeta {
     NewMeta {
         modified_ms: 5,
         etag: ETag {
@@ -23,15 +24,16 @@ fn new_meta(tag: u8) -> NewMeta {
         },
         checksum: None,
         headers: vec![("content-type".into(), "a/b".into())],
+        parts: vec![],
     }
 }
 
-fn content(len: usize, seed: u8) -> Vec<u8> {
+pub fn content(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i * 7 + i / 251) as u8 ^ seed).collect()
 }
 
 /// Runs `f` with one worker of a store that is not closed afterwards.
-fn with_store<T>(dir: &Path, f: impl AsyncFnOnce(Rc<StoreWorker>) -> T) -> T {
+pub fn with_store<T>(dir: &Path, f: impl AsyncFnOnce(Rc<StoreWorker>) -> T) -> T {
     let store = Store::open(options(dir)).unwrap();
     afs_io::block_on(async { f(store.worker(0)).await })
 }
@@ -52,29 +54,29 @@ async fn put_if(
     w.commit(&bucket, key, up, new_meta(tag), check).await
 }
 
-async fn put(w: &StoreWorker, bucket: &str, key: &[u8], data: &[u8]) {
+pub async fn put(w: &StoreWorker, bucket: &str, key: &[u8], data: &[u8]) {
     put_if(w, bucket, key, data, |_| true).await.unwrap();
 }
 
-async fn read(object: &Object) -> Vec<u8> {
+pub async fn read(object: &Object) -> Vec<u8> {
     object
         .read(0, object.meta.size as usize, vec![])
         .await
         .unwrap()
 }
 
-async fn get(w: &StoreWorker, bucket: &str, key: &[u8]) -> Option<Vec<u8>> {
+pub async fn get(w: &StoreWorker, bucket: &str, key: &[u8]) -> Option<Vec<u8>> {
     let bucket = w.bucket(bucket).unwrap();
     let object = w.get(&bucket, key).await.unwrap()?;
     Some(read(&object).await)
 }
 
-async fn delete(w: &StoreWorker, bucket: &str, key: &[u8]) -> bool {
+pub async fn delete(w: &StoreWorker, bucket: &str, key: &[u8]) -> bool {
     let bucket = w.bucket(bucket).unwrap();
     w.delete(&bucket, key, |_| true).await.unwrap()
 }
 
-fn blob_files(dir: &Path) -> usize {
+pub fn blob_files(dir: &Path) -> usize {
     fn count(dir: &Path) -> usize {
         std::fs::read_dir(dir)
             .unwrap()
@@ -85,7 +87,7 @@ fn blob_files(dir: &Path) -> usize {
     count(&dir.join("blob"))
 }
 
-async fn wait_for_blob_files(dir: &Path, n: usize) {
+pub async fn wait_for_blob_files(dir: &Path, n: usize) {
     for _ in 0..500 {
         if blob_files(dir) == n {
             return;
@@ -93,6 +95,21 @@ async fn wait_for_blob_files(dir: &Path, n: usize) {
         afs_io::sleep(std::time::Duration::from_millis(5)).await;
     }
     panic!("{} blob files, not {n}", blob_files(dir));
+}
+
+/// A new index must be exactly like the one that was kept up to date all
+/// along, and there must be no blobs that nothing refers to.
+pub fn check_rebuild(options: &Options) {
+    let options = Options {
+        clean: false,
+        ..options.clone()
+    };
+    let dump = || Store::open(options.clone()).unwrap().index_dump();
+    let before = dump();
+    Store::rebuild_index(options.clone()).unwrap();
+    assert!(dump() == before, "a new index is different");
+    let live = before.iter().filter(|(key, _)| key[0] == 4).count();
+    assert_eq!(blob_files(&options.dir), live);
 }
 
 const SIZES: [usize; 5] = [0, 1, 131_072, 131_073, 1 << 20];
@@ -161,7 +178,7 @@ fn directory_is_guarded() {
         Err(Error::Locked)
     ));
     drop(store);
-    std::fs::write(dir.path().join("format"), "afs 2\n").unwrap();
+    std::fs::write(dir.path().join("format"), "afs 9\n").unwrap();
     assert!(matches!(
         Store::open(options(dir.path())),
         Err(Error::Format(_))
@@ -259,7 +276,7 @@ fn listing_matches_a_simple_model() {
 }
 
 /// Runs `f` on four workers at once, each on a thread of its own.
-fn on_four_workers(store: &Arc<Store>, f: impl AsyncFn(Rc<StoreWorker>, usize) + Sync) {
+pub fn on_four_workers(store: &Arc<Store>, f: impl AsyncFn(Rc<StoreWorker>, usize) + Sync) {
     std::thread::scope(|s| {
         for i in 0..4 {
             let f = &f;
@@ -337,7 +354,7 @@ fn replay_agrees_with_racing_writes() {
     let store = Store::open(options.clone()).unwrap();
     let before = all(&store);
     drop(store);
-    Store::rebuild_index(options.clone()).unwrap();
+    check_rebuild(&options);
     assert_eq!(all(&Store::open(options).unwrap()), before);
 }
 
@@ -541,29 +558,37 @@ fn blob_id_used_again_is_not_deleted() {
     let index = index::Index::open(dir.path(), 1 << 20).unwrap();
     let mut meta = record::tests::meta(5);
     meta.blobs = vec![record::BlobRef { id: 7, size: 5 }];
-    let at = record::Location {
-        stream: 0,
+    let place = record::Place {
         segment: 0,
-        offset: 0,
+        offset: 64,
+        len: 100,
+        data_at: 0,
     };
     let put = record::Op::Put {
         bucket: 1,
         key: b"k".to_vec(),
-        meta: meta.clone(),
+        meta,
+        upload: None,
     };
     let delete = record::Op::Delete {
         bucket: 1,
         key: b"k".to_vec(),
     };
-    for (op, old, dead) in [
-        (&put, None, vec![]),
-        (&delete, Some(&meta), vec![7]),
-        (&put, None, vec![]),
-    ] {
+    let last = recover::Applied {
+        end: recover::Position {
+            segment: 0,
+            offset: 164,
+        },
+        seq: 1,
+        len: 100,
+    };
+    for (op, dead) in [(&put, vec![]), (&delete, vec![7]), (&put, vec![])] {
         let mut batch = rocksdb::WriteBatch::default();
-        index::apply(&mut batch, op, at, old);
-        index.write(batch).unwrap();
+        let replaced = index.replaced_by(op).unwrap();
+        let live = index::apply(&mut batch, op, place, &replaced);
+        index.advance(batch, last, live).unwrap();
         assert_eq!(index.dead_blobs().unwrap(), dead);
+        index.dump();
     }
 }
 
@@ -572,7 +597,6 @@ fn workers_share_the_syncs_of_one_log() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(Options {
         workers: 4,
-        logs: 1,
         ..options(dir.path())
     })
     .unwrap();
@@ -589,33 +613,4 @@ fn workers_share_the_syncs_of_one_log() {
     });
     // One after the other these would be 257.
     assert!(store.log_writes() <= 200, "{} writes", store.log_writes());
-}
-
-#[test]
-fn number_of_logs_may_change() {
-    let dir = tempfile::tempdir().unwrap();
-    for (round, logs) in [3, 1, 2].into_iter().enumerate() {
-        let store = Store::open(Options {
-            workers: 4,
-            logs,
-            ..options(dir.path())
-        })
-        .unwrap();
-        on_four_workers(&store, async |w, i| {
-            if round == 0 && i == 0 {
-                w.create_bucket("b", 1).await.unwrap();
-            }
-            while w.bucket("b").is_none() {
-                afs_io::sleep(std::time::Duration::from_millis(1)).await;
-            }
-            for n in 0..20 {
-                put(&w, "b", &[i as u8, n], &content(9000, n ^ round as u8)).await;
-            }
-        });
-    }
-    with_store(dir.path(), async |w| {
-        for (i, n) in (0..4).flat_map(|i| (0..20).map(move |n| (i, n))) {
-            assert_eq!(get(&w, "b", &[i, n]).await, Some(content(9000, n ^ 2)));
-        }
-    });
 }

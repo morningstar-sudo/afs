@@ -1,4 +1,4 @@
-//! Log files. Each log is a stream of numbered segments.
+//! The files of the log, called segments and numbered from 0.
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
@@ -16,30 +16,28 @@ use crate::record::{Reader, put_u32};
 pub(crate) const DATA_START: u32 = 64;
 const SPARE: &str = "next";
 const ZEROS: usize = 1 << 20;
-const MAGIC: u64 = u64::from_le_bytes(*b"AFSSEG1\0");
+const MAGIC: u64 = u64::from_le_bytes(*b"AFSSEG2\0");
 
-pub(crate) fn path(log_dir: &Path, stream: u16, segment: u32) -> PathBuf {
-    log_dir.join(format!("{stream:04}-{segment:08}.seg"))
+pub(crate) fn path(log_dir: &Path, segment: u32) -> PathBuf {
+    log_dir.join(format!("{segment:08}.seg"))
 }
 
-/// All segments, sorted by stream, then by number.
-pub(crate) fn list(log_dir: &Path) -> io::Result<Vec<(u16, u32)>> {
+/// The numbers of all segments, sorted.
+pub(crate) fn list(log_dir: &Path) -> io::Result<Vec<u32>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(log_dir)? {
         let name = entry?.file_name();
-        let parsed = name
+        let parsed: Option<u32> = name
             .to_str()
-            .and_then(|n| n.strip_suffix(".seg")?.split_once('-'))
-            .and_then(|(s, n)| Some((s.parse().ok()?, n.parse().ok()?)));
+            .and_then(|n| n.strip_suffix(".seg")?.parse().ok());
         found.extend(parsed);
     }
     found.sort_unstable();
     Ok(found)
 }
 
-fn header(stream: u16, segment: u32, generation: u32) -> Vec<u8> {
+fn header(segment: u32, generation: u32) -> Vec<u8> {
     let mut h = MAGIC.to_le_bytes().to_vec();
-    put_u32(&mut h, stream.into());
     put_u32(&mut h, segment);
     put_u32(&mut h, generation);
     let crc = crc32c(&h);
@@ -48,8 +46,8 @@ fn header(stream: u16, segment: u32, generation: u32) -> Vec<u8> {
 }
 
 /// Segments in preparation, which hold nothing yet, have another name.
-fn spare_path(log_dir: &Path, stream: u16, segment: u32) -> PathBuf {
-    path(log_dir, stream, segment).with_extension(SPARE)
+fn spare_path(log_dir: &Path, segment: u32) -> PathBuf {
+    path(log_dir, segment).with_extension(SPARE)
 }
 
 /// Makes a segment durably, but for its name. Its space is written once now,
@@ -57,7 +55,6 @@ fn spare_path(log_dir: &Path, stream: u16, segment: u32) -> PathBuf {
 /// of its own to write. `hurry` cuts this short.
 pub(crate) fn prepare(
     log_dir: &Path,
-    stream: u16,
     segment: u32,
     generation: u32,
     size: u32,
@@ -67,9 +64,9 @@ pub(crate) fn prepare(
         .write(true)
         .create(true)
         .truncate(true)
-        .open(spare_path(log_dir, stream, segment))?;
+        .open(spare_path(log_dir, segment))?;
     fallocate(&file, FallocateFlags::empty(), 0, size.into())?;
-    file.write_all_at(&header(stream, segment, generation), 0)?;
+    file.write_all_at(&header(segment, generation), 0)?;
     let zeros = vec![0; ZEROS];
     let mut at = u64::from(DATA_START);
     while at < size.into() && !hurry.load(Ordering::Relaxed) {
@@ -84,12 +81,12 @@ pub(crate) fn prepare(
 }
 
 /// Gives a prepared segment its name, durably. Never replaces a segment.
-pub(crate) fn name(log_dir: &Path, stream: u16, segment: u32) -> io::Result<()> {
+pub(crate) fn name(log_dir: &Path, segment: u32) -> io::Result<()> {
     renameat_with(
         CWD,
-        spare_path(log_dir, stream, segment),
+        spare_path(log_dir, segment),
         CWD,
-        path(log_dir, stream, segment),
+        path(log_dir, segment),
         RenameFlags::NOREPLACE,
     )?;
     sync_dir(log_dir)
@@ -114,14 +111,14 @@ pub(crate) fn new_generation() -> u32 {
 }
 
 /// The generation in the header, or `None` if the header is damaged.
-pub(crate) fn read_generation(file: &File, stream: u16, segment: u32) -> io::Result<Option<u32>> {
-    let mut bytes = [0; 24];
+pub(crate) fn read_generation(file: &File, segment: u32) -> io::Result<Option<u32>> {
+    let mut bytes = [0; 20];
     if file.metadata()?.len() < DATA_START.into() {
         return Ok(None);
     }
     file.read_exact_at(&mut bytes, 0)?;
-    let generation = Reader(&bytes[16..20]).u32().unwrap_or(0);
-    Ok((bytes[..] == header(stream, segment, generation)).then_some(generation))
+    let generation = Reader(&bytes[12..16]).u32().unwrap_or(0);
+    Ok((bytes[..] == header(segment, generation)).then_some(generation))
 }
 
 /// Drops everything from `end` on, and makes the space ready for use again.

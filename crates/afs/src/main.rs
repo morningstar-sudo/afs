@@ -45,7 +45,6 @@ fn env(name: &str) -> Option<String> {
 fn store_options(config: &Config) -> Options {
     Options {
         workers: config.workers,
-        logs: config.logs,
         sync: config.sync,
         meta_cache: config.meta_cache,
         ..Options::new(&config.data)

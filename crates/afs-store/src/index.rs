@@ -1,20 +1,22 @@
 //! The index: one RocksDB for everything. All of its keys are made here.
 //!
 //! ```text
-//! 00 <stream u16>             how far the index has followed a log stream
-//! 01 <bucket name>            a bucket
-//! 02 <bucket id u64> <key>    an object
-//! 03 <blob id u64>            a blob that is no longer used, to be deleted
-//! 04 <blob id u64>            a blob in use
+//! 00                                      how far the index follows the log
+//! 01 <bucket name>                        a bucket
+//! 02 <bucket id u64> <key>                an object
+//! 03 <blob id u64>                        a blob to be deleted
+//! 04 <blob id u64>                        a blob in use
+//! 05 <bucket id u64> <key> <upload u64>   a multipart upload
+//! 06 <upload u64> <number u16>            a part of one
 //! ```
 //!
 //! Numbers in keys are big-endian, so that they sort. RocksDB writes no log of
 //! its own: each batch carries the log position it belongs to, so whatever
 //! RocksDB still has after a crash also says where to go on reading the log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use rocksdb::{
     BlockBasedOptions, Cache, DB, DBCompressionType, ErrorKind, FlushOptions, Options, ReadOptions,
@@ -22,7 +24,10 @@ use rocksdb::{
 };
 
 use crate::Error;
-use crate::record::{Entry, Location, ObjectMeta, Op, Reader, put_u32, put_u64};
+use crate::record::{
+    BlobRef, BucketMeta, Entry, ObjectMeta, Op, PartMeta, Place, Reader, UploadMeta, Value,
+    encode_entry, put_u32, put_u64,
+};
 use crate::recover::{Applied, Position};
 
 const POSITION: u8 = 0;
@@ -30,6 +35,8 @@ const BUCKET: u8 = 1;
 const OBJECT: u8 = 2;
 const DEAD_BLOB: u8 = 3;
 const LIVE_BLOB: u8 = 4;
+const UPLOAD: u8 = 5;
+const PART: u8 = 6;
 
 /// After this much log, the index is flushed, to keep recovery short.
 const CHECKPOINT_BYTES: u64 = 1 << 30;
@@ -37,6 +44,8 @@ const CHECKPOINT_BYTES: u64 = 1 << 30;
 pub(crate) struct Index {
     db: DB,
     log_bytes: AtomicU64,
+    /// Bytes of the log in records that entries refer to.
+    live: AtomicI64,
 }
 
 fn tagged(tag: u8, rest: &[u8]) -> Vec<u8> {
@@ -56,48 +65,97 @@ pub(crate) fn object_key(bucket: u64, key: &[u8]) -> Vec<u8> {
     k
 }
 
-pub(crate) fn set_position(batch: &mut WriteBatch, stream: u16, last: Applied) {
-    let mut v = Vec::with_capacity(20);
-    put_u32(&mut v, last.end.segment);
-    put_u32(&mut v, last.end.offset);
-    put_u64(&mut v, last.seq);
-    put_u32(&mut v, last.len);
-    batch.put(tagged(POSITION, &stream.to_be_bytes()), v);
+pub(crate) fn bucket_key(name: &str) -> Vec<u8> {
+    tagged(BUCKET, name.as_bytes())
 }
 
-/// Adds what a log record means for the index. `old` is the object that a
-/// `Put` or `Delete` replaces.
-pub(crate) fn apply(batch: &mut WriteBatch, op: &Op, data: Location, old: Option<&ObjectMeta>) {
+pub(crate) fn upload_key(bucket: u64, key: &[u8], id: u64) -> Vec<u8> {
+    let mut k = object_key(bucket, key);
+    k[0] = UPLOAD;
+    k.extend_from_slice(&id.to_be_bytes());
+    k
+}
+
+/// What to lock for an upload.
+pub(crate) fn upload_lock(id: u64) -> Vec<u8> {
+    tagged(UPLOAD, &id.to_be_bytes())
+}
+
+pub(crate) fn part_key(upload: u64, number: u16) -> Vec<u8> {
+    let mut k = tagged(PART, &upload.to_be_bytes());
+    k.extend_from_slice(&number.to_be_bytes());
+    k
+}
+
+/// What a record takes out of the index. Found out before the record is
+/// written, under the locks that keep it true.
+#[derive(Debug, Default)]
+pub(crate) struct Replaced {
+    /// Entries that go, besides the one that the record itself is about.
+    keys: Vec<Vec<u8>>,
+    /// Records in the log that nothing refers to any more.
+    bytes: i64,
+    /// Blobs that are no longer used, together with those that belonged to the
+    /// same object, in order.
+    pub blobs: Vec<Vec<u64>>,
+}
+
+impl Replaced {
+    /// `now` is what the record stores: blobs in there stay in use.
+    fn add(&mut self, place: Place, old: &[BlobRef], now: &[BlobRef]) {
+        self.bytes += i64::from(place.len);
+        let gone = old.iter().filter(|b| now.iter().all(|n| n.id != b.id));
+        let gone: Vec<u64> = gone.map(|b| b.id).collect();
+        if !gone.is_empty() {
+            self.blobs.push(gone);
+        }
+    }
+
+    pub fn object(&mut self, old: &Entry<ObjectMeta>, now: &[BlobRef]) {
+        self.add(old.place, &old.value.blobs, now);
+    }
+}
+
+/// The entry that a record sets or removes.
+pub(crate) fn key_of(op: &Op) -> Vec<u8> {
     match op {
-        Op::CreateBucket {
-            id,
-            name,
-            created_ms,
-        } => {
-            let mut v = Vec::with_capacity(16);
-            put_u64(&mut v, *id);
-            put_u64(&mut v, *created_ms);
-            batch.put(tagged(BUCKET, name.as_bytes()), v);
+        Op::CreateBucket { name, .. } | Op::DeleteBucket { name } => bucket_key(name),
+        Op::Put { bucket, key, .. } | Op::Delete { bucket, key } => object_key(*bucket, key),
+        Op::CreateUpload {
+            bucket, key, id, ..
         }
-        Op::DeleteBucket { name } => batch.delete(tagged(BUCKET, name.as_bytes())),
-        Op::Put { bucket, key, meta } => {
-            let entry = Entry {
-                data,
-                meta: meta.clone(),
-            };
-            batch.put(object_key(*bucket, key), entry.encode());
-            for blob in &meta.blobs {
-                batch.put(tagged(LIVE_BLOB, &blob.id.to_be_bytes()), []);
-                // Should an ID ever be used again, its past must not count.
-                batch.delete(tagged(DEAD_BLOB, &blob.id.to_be_bytes()));
-            }
-        }
-        Op::Delete { bucket, key } => batch.delete(object_key(*bucket, key)),
+        | Op::AbortUpload { bucket, key, id } => upload_key(*bucket, key, *id),
+        Op::Part { upload, number, .. } => part_key(*upload, *number),
     }
-    for blob in old.iter().flat_map(|o| &o.blobs) {
-        batch.delete(tagged(LIVE_BLOB, &blob.id.to_be_bytes()));
-        batch.put(tagged(DEAD_BLOB, &blob.id.to_be_bytes()), []);
+}
+
+/// Adds what a log record means for the index. Returns by how much the bytes
+/// of the log that are in use change.
+pub(crate) fn apply(batch: &mut WriteBatch, op: &Op, place: Place, replaced: &Replaced) -> i64 {
+    let key = key_of(op);
+    for key in &replaced.keys {
+        batch.delete(key);
     }
+    for blob in replaced.blobs.iter().flatten() {
+        batch.delete(tagged(LIVE_BLOB, &blob.to_be_bytes()));
+        batch.put(tagged(DEAD_BLOB, &blob.to_be_bytes()), []);
+    }
+    let Some(value) = op.value() else {
+        batch.delete(key);
+        return -replaced.bytes;
+    };
+    batch.put(key, encode_entry(place, value));
+    let blobs = match op {
+        Op::Put { meta, .. } => &meta.blobs[..],
+        Op::Part { meta, .. } => &meta.blobs,
+        _ => &[],
+    };
+    for blob in blobs {
+        batch.put(tagged(LIVE_BLOB, &blob.id.to_be_bytes()), []);
+        // Should an ID ever be used again, its past must not count.
+        batch.delete(tagged(DEAD_BLOB, &blob.id.to_be_bytes()));
+    }
+    i64::from(place.len) - replaced.bytes
 }
 
 impl Index {
@@ -117,13 +175,58 @@ impl Index {
         options.set_compression_type(DBCompressionType::Lz4);
         options.set_max_open_files(-1);
         options.set_keep_log_file_num(5);
-        Ok(Index {
+        let index = Index {
             db: DB::open(&options, path)?,
             log_bytes: AtomicU64::new(0),
-        })
+            live: AtomicI64::new(0),
+        };
+        if let Some((_, live)) = index.read_position()? {
+            index.live.store(live, Ordering::Relaxed);
+        }
+        Ok(index)
     }
 
-    pub fn write(&self, batch: WriteBatch) -> Result<(), Error> {
+    /// Writes what the log says up to `last`. There is only one caller at any
+    /// time.
+    pub fn advance(&self, mut batch: WriteBatch, last: Applied, live: i64) -> Result<(), Error> {
+        let live = self.live.load(Ordering::Relaxed) + live;
+        let mut v = Vec::with_capacity(28);
+        put_u32(&mut v, last.end.segment);
+        put_u32(&mut v, last.end.offset);
+        put_u64(&mut v, last.seq);
+        put_u32(&mut v, last.len);
+        put_u64(&mut v, live as u64);
+        batch.put([POSITION], v);
+        self.write(batch)?;
+        self.live.store(live, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Bytes of the log in records that are still needed.
+    pub fn live_bytes(&self) -> u64 {
+        self.live.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// All that is stored, except for how far it follows the log. Checks the
+    /// count of live bytes on the way.
+    #[cfg(test)]
+    pub fn dump(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut live = 0;
+        let mut entries = Vec::new();
+        for item in self.db.iterator(rocksdb::IteratorMode::Start) {
+            let (key, value) = item.unwrap();
+            if [BUCKET, OBJECT, UPLOAD, PART].contains(&key[0]) {
+                live += u64::from(Reader(&value[8..]).u32().unwrap());
+            }
+            if key[0] != POSITION {
+                entries.push((key.into(), value.into()));
+            }
+        }
+        assert_eq!(self.live_bytes(), live);
+        entries
+    }
+
+    fn write(&self, batch: WriteBatch) -> Result<(), Error> {
         let mut options = WriteOptions::default();
         options.disable_wal(true);
         Ok(self.db.write_opt(batch, &options)?)
@@ -144,34 +247,121 @@ impl Index {
         Ok(())
     }
 
-    /// Per stream, the last record in the index.
-    pub fn positions(&self) -> Result<BTreeMap<u16, Applied>, Error> {
-        self.scan(POSITION, |key, value| {
-            let mut r = Reader(value);
-            Some((
-                u16::from_be_bytes(key.try_into().ok()?),
-                Applied {
-                    end: Position {
-                        segment: r.u32()?,
-                        offset: r.u32()?,
-                    },
-                    seq: r.u64()?,
-                    len: r.u32()?,
+    /// The last record in the index.
+    pub fn position(&self) -> Result<Option<Applied>, Error> {
+        Ok(self.read_position()?.map(|(last, _)| last))
+    }
+
+    fn read_position(&self) -> Result<Option<(Applied, i64)>, Error> {
+        let Some(value) = self.db.get_pinned([POSITION])? else {
+            return Ok(None);
+        };
+        let mut r = Reader(&value);
+        let mut read = || {
+            let last = Applied {
+                end: Position {
+                    segment: r.u32()?,
+                    offset: r.u32()?,
                 },
-            ))
+                seq: r.u64()?,
+                len: r.u32()?,
+            };
+            Some((last, r.u64()? as i64))
+        };
+        let read = read().ok_or(Error::Index("the position cannot be read".into()))?;
+        Ok(Some(read))
+    }
+
+    /// All buckets by name.
+    pub fn buckets(&self) -> Result<BTreeMap<String, BucketMeta>, Error> {
+        self.scan(&[BUCKET], |key, value| {
+            let bucket = Entry::<BucketMeta>::decode(value).ok()?;
+            Some((String::from_utf8(key.to_vec()).ok()?, bucket.value))
         })
     }
 
-    /// All buckets: name, ID and creation time.
-    pub fn buckets(&self) -> Result<BTreeMap<String, (u64, u64)>, Error> {
-        self.scan(BUCKET, |key, value| {
-            let mut r = Reader(value);
-            Some((String::from_utf8(key.to_vec()).ok()?, (r.u64()?, r.u64()?)))
+    /// The parts of an upload, in order.
+    pub fn parts(&self, upload: u64) -> Result<Vec<(u16, Entry<PartMeta>)>, Error> {
+        self.scan(&tagged(PART, &upload.to_be_bytes()), |key, value| {
+            let number = u16::from_be_bytes(key.try_into().ok()?);
+            Some((number, Entry::decode(value).ok()?))
         })
+    }
+
+    /// Finds out what a record replaces.
+    pub fn replaced_by(&self, op: &Op) -> Result<Replaced, Error> {
+        let mut replaced = Replaced::default();
+        match op {
+            Op::CreateBucket { name, .. } | Op::DeleteBucket { name } => {
+                if let Some(old) = self.get::<BucketMeta>(&bucket_key(name))? {
+                    replaced.add(old.place, &[], &[]);
+                }
+            }
+            Op::Put {
+                bucket,
+                key,
+                meta,
+                upload,
+            } => {
+                if let Some(old) = self.get(&object_key(*bucket, key))? {
+                    replaced.object(&old, &meta.blobs);
+                }
+                if let Some(id) = upload {
+                    self.end_upload(&mut replaced, *bucket, key, *id, &meta.blobs)?;
+                }
+            }
+            Op::Delete { bucket, key } => {
+                if let Some(old) = self.get(&object_key(*bucket, key))? {
+                    replaced.object(&old, &[]);
+                }
+            }
+            Op::CreateUpload {
+                bucket, key, id, ..
+            } => {
+                if let Some(old) = self.get::<UploadMeta>(&upload_key(*bucket, key, *id))? {
+                    replaced.add(old.place, &[], &[]);
+                }
+            }
+            Op::Part {
+                upload,
+                number,
+                meta,
+            } => {
+                if let Some(old) = self.get::<PartMeta>(&part_key(*upload, *number))? {
+                    replaced.add(old.place, &old.value.blobs, &meta.blobs);
+                }
+            }
+            Op::AbortUpload { bucket, key, id } => {
+                self.end_upload(&mut replaced, *bucket, key, *id, &[])?;
+            }
+        }
+        Ok(replaced)
+    }
+
+    fn end_upload(
+        &self,
+        replaced: &mut Replaced,
+        bucket: u64,
+        key: &[u8],
+        id: u64,
+        now: &[BlobRef],
+    ) -> Result<(), Error> {
+        let upload_key = upload_key(bucket, key, id);
+        if let Some(old) = self.get::<UploadMeta>(&upload_key)? {
+            replaced.add(old.place, &[], &[]);
+        }
+        replaced.keys.push(upload_key);
+        let kept: HashSet<u64> = now.iter().map(|b| b.id).collect();
+        for (number, mut part) in self.parts(id)? {
+            part.value.blobs.retain(|b| !kept.contains(&b.id));
+            replaced.add(part.place, &part.value.blobs, &[]);
+            replaced.keys.push(part_key(id, number));
+        }
+        Ok(())
     }
 
     pub fn dead_blobs(&self) -> Result<Vec<u64>, Error> {
-        self.scan(DEAD_BLOB, |key, _| {
+        self.scan(&[DEAD_BLOB], |key, _| {
             Some(u64::from_be_bytes(key.try_into().ok()?))
         })
     }
@@ -190,17 +380,17 @@ impl Index {
 
     fn scan<T, C: FromIterator<T>>(
         &self,
-        tag: u8,
+        prefix: &[u8],
         read: impl Fn(&[u8], &[u8]) -> Option<T>,
     ) -> Result<C, Error> {
         let mut options = ReadOptions::default();
-        options.set_iterate_lower_bound([tag]);
-        options.set_iterate_upper_bound([tag + 1]);
+        options.set_iterate_lower_bound(prefix);
+        options.set_iterate_upper_bound(after_prefix(prefix));
         let mut it = self.db.raw_iterator_opt(options);
         it.seek_to_first();
         let items = std::iter::from_fn(|| {
             let (key, value) = it.item()?;
-            let item = read(&key[1..], value);
+            let item = read(&key[prefix.len()..], value);
             it.next();
             Some(item)
         });
@@ -209,17 +399,25 @@ impl Index {
         items.ok_or(Error::Index("an entry cannot be read".into()))
     }
 
-    /// Looks an object up. May read from the disk.
-    pub fn get(&self, object_key: &[u8]) -> Result<Option<Entry>, Error> {
-        let value = self.db.get_pinned(object_key)?;
+    /// Looks an entry up. May read from the disk.
+    pub fn get<T: Value>(&self, key: &[u8]) -> Result<Option<Entry<T>>, Error> {
+        let value = self.db.get_pinned(key)?;
         value.map(|v| Entry::decode(&v)).transpose()
     }
 
-    /// Looks an object up in memory only. `None` when that is not enough.
-    pub fn get_cached(&self, object_key: &[u8]) -> Result<Option<Option<Entry>>, Error> {
+    /// Which record an entry is from, whatever it is.
+    pub fn place(&self, key: &[u8]) -> Result<Option<Place>, Error> {
+        let value = self.db.get_pinned(key)?;
+        value
+            .map(|v| Place::decode(&mut Reader(&v)).ok_or_else(unreadable))
+            .transpose()
+    }
+
+    /// Looks an entry up in memory only. `None` when that is not enough.
+    pub fn get_cached<T: Value>(&self, key: &[u8]) -> Result<Option<Option<Entry<T>>>, Error> {
         let mut options = ReadOptions::default();
         options.set_read_tier(ReadTier::BlockCache);
-        match self.db.get_pinned_opt(object_key, &options) {
+        match self.db.get_pinned_opt(key, &options) {
             Ok(value) => Ok(Some(value.map(|v| Entry::decode(&v)).transpose()?)),
             Err(e) if e.kind() == ErrorKind::Incomplete => Ok(None),
             Err(e) => Err(e.into()),
@@ -237,8 +435,30 @@ impl Index {
         Ok(page.objects.is_empty())
     }
 
-    /// Lists part of a bucket. Reads from the disk.
+    /// Lists the objects in a part of a bucket. Reads from the disk.
     pub fn list(&self, bucket: u64, q: &ListQuery) -> Result<ListPage, Error> {
+        self.list_entries(OBJECT, bucket, q)
+    }
+
+    /// Lists multipart uploads. The keys of the result have the ID of the
+    /// upload appended, and so may `after`.
+    pub fn list_uploads(&self, bucket: u64, q: &ListQuery) -> Result<ListPage<UploadMeta>, Error> {
+        self.list_entries(UPLOAD, bucket, q)
+    }
+
+    fn list_entries<T: Value>(
+        &self,
+        tag: u8,
+        bucket: u64,
+        q: &ListQuery,
+    ) -> Result<ListPage<T>, Error> {
+        let object_key = |bucket: u64, key: &[u8]| {
+            let mut k = object_key(bucket, key);
+            k[0] = tag;
+            k
+        };
+        // Is not part of the key that was given to the upload.
+        let id_len = if tag == UPLOAD { 8 } else { 0 };
         let mut page = ListPage::default();
         if q.max_keys == 0 {
             return Ok(page);
@@ -255,17 +475,20 @@ impl Index {
             if q.delimiter.is_empty() {
                 return None;
             }
-            let rest = key.get(q.prefix.len()..)?;
+            let rest = key.get(q.prefix.len()..key.len() - id_len)?;
             let at = rest
                 .windows(q.delimiter.len())
                 .position(|w| w == q.delimiter)?;
             Some(q.prefix.len() + at + q.delimiter.len())
         };
+        // Whether this is itself a common prefix that was listed.
+        let ends_group = |after: &[u8]| {
+            let with_id = [after, &[0; 8][..id_len]].concat();
+            rolled_up(&with_id) == Some(after.len())
+        };
         match &q.after {
             // Everything under a common prefix was covered by listing it.
-            Some(after)
-                if after.starts_with(&q.prefix) && rolled_up(after) == Some(after.len()) =>
-            {
+            Some(after) if after.starts_with(&q.prefix) && ends_group(after) => {
                 it.seek(after_prefix(&object_key(bucket, after)));
             }
             Some(after) if *after >= q.prefix => {
@@ -293,7 +516,7 @@ impl Index {
                 None => {
                     last = key.to_vec();
                     page.objects
-                        .push((last.clone(), Entry::decode(value)?.meta));
+                        .push((last.clone(), Entry::decode(value)?.value));
                     it.next();
                 }
             }
@@ -301,6 +524,10 @@ impl Index {
         it.status()?;
         Ok(page)
     }
+}
+
+fn unreadable() -> Error {
+    Error::Index("an entry cannot be read".into())
 }
 
 /// The smallest key above all keys with this prefix. The prefix begins with a
@@ -324,10 +551,20 @@ pub struct ListQuery {
     pub max_keys: usize,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct ListPage {
-    pub objects: Vec<(Vec<u8>, ObjectMeta)>,
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListPage<T = ObjectMeta> {
+    pub objects: Vec<(Vec<u8>, T)>,
     pub prefixes: Vec<Vec<u8>>,
     /// Set when there is more: pass it as `after` to go on.
     pub next: Option<Vec<u8>>,
+}
+
+impl<T> Default for ListPage<T> {
+    fn default() -> Self {
+        ListPage {
+            objects: Vec::new(),
+            prefixes: Vec::new(),
+            next: None,
+        }
+    }
 }

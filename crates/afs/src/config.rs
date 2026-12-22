@@ -14,8 +14,6 @@ pub struct Config {
     pub region: String,
     pub workers: usize,
     pub io: IoMode,
-    /// Logs shared by the workers.
-    pub logs: usize,
     pub data: PathBuf,
     /// Bytes of memory for the cache of the index.
     pub meta_cache: usize,
@@ -35,7 +33,6 @@ impl fmt::Debug for Config {
             .field("region", &self.region)
             .field("workers", &self.workers)
             .field("io", &self.io)
-            .field("logs", &self.logs)
             .field("data", &self.data)
             .field("meta_cache", &self.meta_cache)
             .field("sync", &self.sync)
@@ -87,13 +84,6 @@ impl Config {
                 Some("uring") => IoMode::Uring,
                 Some("epoll") => IoMode::Epoll,
                 Some(v) => return Err(invalid("AFS_IO", v, "auto, uring or epoll")),
-            },
-            logs: match optional("AFS_LOGS") {
-                None => 1,
-                Some(v) => match v.parse() {
-                    Ok(n @ 1..=64) => n,
-                    _ => return Err(invalid("AFS_LOGS", &v, "a number from 1 to 64")),
-                },
             },
             data: optional("AFS_DATA")
                 .unwrap_or_else(|| "/data".into())
@@ -197,7 +187,6 @@ mod tests {
             ("AFS_WORKERS", "0"),
             ("AFS_WORKERS", "x"),
             ("AFS_IO", "kqueue"),
-            ("AFS_LOGS", "0"),
             ("AFS_META_CACHE", "12 parsecs"),
             ("AFS_META_CACHE", "MiB"),
             ("AFS_SYNC", "maybe"),
