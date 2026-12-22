@@ -280,3 +280,16 @@ fn response_overrides(req: &Request<'_>) -> Result<Vec<(&'static str, String)>, 
     }
     Ok(found)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_etags_differ_with_size_and_content() {
+        let etag = fast_etag(5, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(etag.to_string(), "00000000000000050807060504030201-1");
+        assert_ne!(etag, fast_etag(6, &[1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_ne!(etag, fast_etag(5, &[1, 2, 3, 4, 5, 6, 7, 9]));
+    }
+}

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use afs_http::{Head, MAX_HEAD, ParseError, parse_head, write_head};
 use afs_io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufResult, Conn, IntoInner, IoBuf,
-    Stopping, TcpStream, timeout_at,
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufResult, Conn, FilePipe, IntoInner,
+    IoBuf, Stopping, TcpStream, timeout_at,
 };
 use futures_lite::future::{or, yield_now, zip};
 
@@ -21,6 +21,8 @@ const LINGER: Duration = Duration::from_secs(1);
 const TURN: u32 = 16;
 /// Content is sent in pieces of this size.
 const PIECE: usize = 256 * 1024;
+/// From this size on, setting up a pipe pays off.
+const PIPE_MIN: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -262,6 +264,22 @@ impl Session {
             self.output.extend_from_slice(&first);
             self.spare = first;
             return self.flush().await;
+        }
+        if len >= PIPE_MIN
+            && let Some((file, offset)) = object.file()
+            && let Ok(Some(mut pipe)) = FilePipe::new().await
+        {
+            self.flush().await?;
+            self.output = first;
+            self.flush().await?;
+            while sent < len {
+                self.take_turn().await;
+                let deadline = Instant::now() + self.limits.idle_timeout;
+                let send = pipe.send(file, offset + start + sent, len - sent, &self.stream);
+                let done = timeout_at(deadline, send).await.map_err(|_| End::Hangup)?;
+                sent += done.map_err(|_| End::Hangup)? as u64;
+            }
+            return Ok(());
         }
         self.flush().await?;
         let mut piece = first;

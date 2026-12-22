@@ -5,6 +5,8 @@
 //! the listeners (`SO_REUSEPORT`).
 #![forbid(unsafe_code)]
 
+mod file_pipe;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt;
@@ -32,6 +34,7 @@ pub use compio::io::{
 pub use compio::net::TcpStream;
 pub use compio::runtime::{spawn, spawn_blocking};
 pub use compio::time::{sleep, timeout_at};
+pub use file_pipe::FilePipe;
 
 const BACKLOG: i32 = 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);

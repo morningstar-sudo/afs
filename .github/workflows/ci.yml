@@ -10,9 +10,11 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      # The bindings of RocksDB are generated with libclang.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
@@ -20,7 +22,7 @@ jobs:
       - run: cargo test --workspace --locked
   e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -41,3 +43,5 @@ jobs:
           python-version: "3.12"
       - run: pip install -r tests/e2e/requirements.txt
       - run: bash tests/e2e/run.sh ${{ matrix.io }}
+        env:
+          PYTHONUNBUFFERED: 1
