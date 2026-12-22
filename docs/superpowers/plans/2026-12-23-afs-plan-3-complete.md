@@ -43,32 +43,32 @@
 ## Task
 
 ### Task 1: Log chung
-- [ ] Test: 64 commit từ 4 luồng dùng ít hơn 64 lần sync; replay đúng; nhiều log.
-- [ ] Luồng ghi log, chuẩn bị segment nền, hết đĩa khi tạo segment thì thử lại thay vì thoát. Đo PUT 4 KiB với 1, 2, 4, 12 log rồi chọn mặc định.
+- [x] Test: 64 commit từ 4 luồng dùng ít hơn 64 lần sync; replay đúng; nhiều log.
+- [x] Luồng ghi log, chuẩn bị segment nền, hết đĩa khi tạo segment thì thử lại thay vì thoát. Đo PUT 4 KiB với 1, 2, 4, 12 log rồi chọn mặc định.
 
 ### Task 2: Định dạng `afs 2` và multipart trong store
-- [ ] Bản ghi `CreateUpload`, `Part`, `Put` kèm upload, `EndUpload`; index giữ vị trí bản ghi cho mọi mục; đếm byte sống theo segment.
-- [ ] Object nhiều blob, ghim blob khi đang tải. Test đua Complete/Part/Abort, mở lại, rebuild cho kết quả giống hệt.
+- [x] Bản ghi `CreateUpload`, `Part`, `Put` kèm upload, `EndUpload`; index giữ vị trí bản ghi cho mọi mục; đếm byte sống theo segment.
+- [x] Object nhiều blob, ghim blob khi đang tải. Test đua Complete/Part/Abort, mở lại, rebuild cho kết quả giống hệt.
 
 ### Task 3: API multipart và copy
-- [ ] Create, UploadPart, Complete (gửi lại được), Abort, ListParts, ListMultipartUploads, CopyObject, UploadPartCopy, `partNumber`. Checksum COMPOSITE và FULL_OBJECT.
-- [ ] Test boto3 `upload_file` 100 MB, `aws s3 cp` file 100 MB, `mc`.
+- [x] Create, UploadPart, Complete (gửi lại được), Abort, ListParts, ListMultipartUploads, CopyObject, UploadPartCopy, `partNumber`. Checksum COMPOSITE và FULL_OBJECT.
+- [x] Test boto3 `upload_file` 100 MB, `aws s3 cp` file 100 MB, `mc`.
 
 ### Task 4: Dọn rác
-- [ ] Test: ghi đè nhiều lần thì dung lượng log có trần; xóa rồi dọn rồi rebuild thì object không sống lại; đang đọc segment bị xóa vẫn đúng.
-- [ ] `crash.py` chạy với segment nhỏ để dọn rác diễn ra trong lúc bị kill.
+- [x] Test: ghi đè nhiều lần thì dung lượng log có trần; xóa rồi dọn rồi rebuild thì object không sống lại; đang đọc segment bị xóa vẫn đúng.
+- [x] `crash.py` chạy với segment nhỏ để dọn rác diễn ra trong lúc bị kill.
 
 ### Task 5: Việc tồn từ plan 2
-- [ ] Hạn thời gian theo tiến độ khi tải chậm; 416 có `Content-Range`; kiểm tra thứ tự sync bằng `strace` tự động.
+- [x] Hạn thời gian theo tiến độ khi tải chậm; 416 có `Content-Range`; kiểm tra thứ tự sync bằng `strace` tự động.
 
 ### Task 6: MD5 nhiều làn bằng asm
-- [ ] AVX2 8 làn, AVX-512 16 làn; test đối chiếu và guard page; gom việc băm của các kết nối trên mỗi worker; giữ nếu PUT đồng thời nhanh hơn.
+- [x] AVX2 8 làn, AVX-512 16 làn; test đối chiếu và guard page; gom việc băm của các kết nối trên mỗi worker; giữ nếu PUT đồng thời nhanh hơn.
 
 ### Task 7: Fuzz
-- [ ] Head HTTP, chunk, URI, XML, bản ghi log; mỗi đích chạy sạch ít nhất một phút.
+- [x] Head HTTP, chunk, URI, XML, bản ghi log; mỗi đích chạy sạch ít nhất một phút.
 
 ### Task 8: Benchmark và chạy bền
-- [ ] So với MinIO và RustFS theo mục 11 của spec, ghi vào `docs/benchmarks.md`. Chạy bền 30 phút với dọn rác.
+- [x] So với MinIO và RustFS theo mục 11 của spec, ghi vào `docs/benchmarks.md`. Chạy bền 30 phút với dọn rác.
 
 ## Điều kiện hoàn thành
 
