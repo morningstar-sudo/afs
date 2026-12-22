@@ -8,10 +8,11 @@ use std::borrow::Cow;
 use std::sync::{PoisonError, RwLock};
 
 use afs_hash::{ct_eq, unhex};
-use afs_http::Head;
+use afs_http::{Head, percent_decode, query_pairs};
 use canonical::ALGORITHM;
 
 const MAX_SKEW_SECS: i64 = 15 * 60;
+const MAX_EXPIRES_SECS: i64 = 7 * 24 * 3600;
 
 /// How the client declared the request body in `x-amz-content-sha256`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +86,25 @@ impl Verifier {
 
     /// Checks the signature of a request. `now` is in seconds since 1970.
     pub fn verify(&self, head: &Head<'_>, now: i64) -> Result<AuthContext, AuthError> {
-        let authorization = head.header("authorization").ok_or(AuthError::Missing)?;
+        let presigned = query_pairs(head.query).any(|(name, _)| name == "X-Amz-Algorithm");
+        let authorization = head.header("authorization");
+        match authorization {
+            Some(_) if presigned => Err(AuthError::MalformedQuery),
+            Some(value) => self.verify_header(head, value, now),
+            None if presigned => self.verify_presigned(head, now),
+            None if query_pairs(head.query).any(|(name, _)| name == "AWSAccessKeyId") => {
+                Err(AuthError::UnsupportedV2)
+            }
+            None => Err(AuthError::Missing),
+        }
+    }
+
+    fn verify_header(
+        &self,
+        head: &Head<'_>,
+        authorization: &[u8],
+        now: i64,
+    ) -> Result<AuthContext, AuthError> {
         let claim = header_claim(head, authorization)?;
         let signed_at = self.check_credential(&claim)?;
         if (now - signed_at).abs() > MAX_SKEW_SECS {
@@ -94,6 +113,21 @@ impl Verifier {
         let payload = head
             .header("x-amz-content-sha256")
             .ok_or(AuthError::BadContentSha256)?;
+        self.check_signature(head, claim, payload)
+    }
+
+    fn verify_presigned(&self, head: &Head<'_>, now: i64) -> Result<AuthContext, AuthError> {
+        let (claim, expires) = query_claim(head)?;
+        let signed_at = self.check_credential(&claim)?;
+        if now < signed_at - MAX_SKEW_SECS {
+            return Err(AuthError::Skewed);
+        }
+        if now > signed_at + expires {
+            return Err(AuthError::Expired);
+        }
+        let payload = head
+            .header("x-amz-content-sha256")
+            .unwrap_or(b"UNSIGNED-PAYLOAD");
         self.check_signature(head, claim, payload)
     }
 
@@ -188,7 +222,7 @@ impl Verifier {
     }
 }
 
-fn header_claim<'a>(head: &Head<'a>, authorization: &'a [u8]) -> Result<Claim<'a>, AuthError> {
+fn header_claim<'a>(head: &'a Head<'_>, authorization: &'a [u8]) -> Result<Claim<'a>, AuthError> {
     let bad = AuthError::MalformedHeader;
     let text = str::from_utf8(authorization).map_err(|_| bad)?;
     let (scheme, fields) = text.split_once(' ').ok_or(bad)?;
@@ -215,6 +249,32 @@ fn header_claim<'a>(head: &Head<'a>, authorization: &'a [u8]) -> Result<Claim<'a
         amz_date: str::from_utf8(amz_date).map_err(|_| bad)?.into(),
         malformed: bad,
     })
+}
+
+/// Reads a presigned URL, and returns its lifetime in seconds as well.
+fn query_claim<'a>(head: &'a Head<'_>) -> Result<(Claim<'a>, i64), AuthError> {
+    let bad = AuthError::MalformedQuery;
+    let get = |name: &str| -> Result<String, AuthError> {
+        let (_, value) = query_pairs(head.query)
+            .find(|(n, _)| *n == name)
+            .ok_or(bad)?;
+        String::from_utf8(percent_decode(value).ok_or(bad)?).map_err(|_| bad)
+    };
+    if get("X-Amz-Algorithm")? != ALGORITHM {
+        return Err(bad);
+    }
+    let expires = match get("X-Amz-Expires")?.parse() {
+        Ok(n @ 1..=MAX_EXPIRES_SECS) => n,
+        _ => return Err(bad),
+    };
+    let claim = Claim {
+        credential: get("X-Amz-Credential")?.into(),
+        signed: get("X-Amz-SignedHeaders")?.into(),
+        signature: unhex(get("X-Amz-Signature")?.as_bytes()).ok_or(bad)?,
+        amz_date: get("X-Amz-Date")?.into(),
+        malformed: bad,
+    };
+    Ok((claim, expires))
 }
 
 fn parse_payload(value: &[u8]) -> Option<Payload> {
