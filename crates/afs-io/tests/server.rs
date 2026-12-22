@@ -203,3 +203,79 @@ fn address_in_use_is_an_error() {
     cfg.addr = taken.local_addr().unwrap();
     assert!(Server::start(cfg, Shutdown::new(), echo).is_err());
 }
+
+#[test]
+fn second_server_on_the_port_is_refused() {
+    let shutdown = Shutdown::new();
+    let cfg = config(IoMode::Auto, 2, 1);
+    let server = Server::start(cfg.clone(), shutdown.clone(), echo).unwrap();
+    let again = ServerConfig {
+        addr: server.local_addr(),
+        ..cfg
+    };
+    let err = Server::start(again, Shutdown::new(), echo).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    shutdown.trigger();
+    assert!(server.join(Duration::from_secs(5)));
+}
+
+#[test]
+fn init_runs_once_per_worker() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let shutdown = Shutdown::new();
+    let init = {
+        let seen = seen.clone();
+        move |i: usize| {
+            let name = std::thread::current().name().unwrap().to_owned();
+            seen.lock().unwrap().push((i, name));
+            // Not `Send`, and needs the runtime: state of one worker.
+            let state = std::rc::Rc::new(i);
+            spawn(async {}).detach();
+            Ok(move |conn: Conn| {
+                let _state = state.clone();
+                echo(conn)
+            })
+        }
+    };
+    let server = Server::start_with(config(IoMode::Auto, 3, 10), shutdown.clone(), init).unwrap();
+    round_trip(&mut connect(server.local_addr()), b"hello");
+    let want: Vec<_> = (0..3).map(|i| (i, format!("afs-w{i}"))).collect();
+    assert_eq!(*seen.lock().unwrap(), want);
+    shutdown.trigger();
+    assert!(server.join(Duration::from_secs(5)));
+}
+
+#[test]
+fn failing_init_fails_the_start() {
+    let init = |i| match i {
+        1 => Err(std::io::Error::other("no luck")),
+        _ => Ok(echo),
+    };
+    let start = Server::start_with(config(IoMode::Auto, 3, 10), Shutdown::new(), init);
+    assert_eq!(start.err().unwrap().to_string(), "no luck");
+}
+
+/// Cloning the handler happens in the worker itself, not in a connection.
+struct Bomb;
+
+impl Clone for Bomb {
+    fn clone(&self) -> Self {
+        panic!("expected test panic")
+    }
+}
+
+#[test]
+fn dead_worker_stops_the_server() {
+    let shutdown = Shutdown::new();
+    let init = |_| {
+        let bomb = Bomb;
+        Ok(move |conn: Conn| {
+            let _ = &bomb;
+            echo(conn)
+        })
+    };
+    let server = Server::start_with(config(IoMode::Auto, 2, 10), shutdown.clone(), init).unwrap();
+    let _c = connect(server.local_addr());
+    shutdown.wait_blocking(); // nobody triggered it but the server
+    assert!(!server.join(Duration::from_secs(5)));
+}

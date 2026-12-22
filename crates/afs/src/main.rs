@@ -65,12 +65,16 @@ fn serve() -> Result<(), Box<dyn Error>> {
         server.backend()
     );
 
-    signals.forever().next();
+    let on_signal = shutdown.clone();
+    std::thread::spawn(move || {
+        signals.forever().next();
+        on_signal.trigger();
+    });
+    shutdown.wait_blocking();
     eprintln!("afs stopping");
-    shutdown.trigger();
     if server.join(SHUTDOWN_GRACE) {
         Ok(())
     } else {
-        Err("some connections did not finish in time".into())
+        Err("a worker failed, or connections did not finish in time".into())
     }
 }

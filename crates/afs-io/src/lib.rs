@@ -20,16 +20,22 @@ use std::time::{Duration, Instant};
 use compio::driver::{DriverType, ProactorBuilder};
 use compio::net::{TcpListener, TcpSocket};
 use compio::runtime::{Runtime, RuntimeBuilder};
-use event_listener::Event;
+use event_listener::{Event, Listener};
 use futures_lite::future::or;
 
-pub use compio::buf::BufResult;
-pub use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+pub use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut};
+pub use compio::fs::File;
+pub use compio::io::{
+    AsyncRead, AsyncReadAt, AsyncReadAtExt, AsyncReadExt, AsyncWrite, AsyncWriteAt,
+    AsyncWriteAtExt, AsyncWriteExt,
+};
 pub use compio::net::TcpStream;
+pub use compio::runtime::{spawn, spawn_blocking};
 pub use compio::time::timeout_at;
 
 const BACKLOG: i32 = 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoMode {
@@ -122,6 +128,16 @@ impl Shutdown {
         self.0.triggered.load(Ordering::SeqCst)
     }
 
+    /// Like [`Shutdown::wait`], for a thread without a runtime.
+    pub fn wait_blocking(&self) {
+        while !self.is_triggered() {
+            let listener = self.0.event.listen();
+            if !self.is_triggered() {
+                listener.wait();
+            }
+        }
+    }
+
     pub async fn wait(&self) {
         while !self.is_triggered() {
             let listener = self.0.event.listen();
@@ -141,12 +157,34 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts the workers, and returns once all of them are listening.
+    /// Starts a server whose workers have no state of their own.
     pub fn start<F, Fut>(cfg: ServerConfig, shutdown: Shutdown, handler: F) -> io::Result<Server>
     where
         F: Fn(Conn) -> Fut + Clone + Send + 'static,
         Fut: Future<Output = ()> + 'static,
     {
+        Self::start_with(cfg, shutdown, move |_| Ok(handler.clone()))
+    }
+
+    /// Starts the workers, and returns once all of them are listening. Each
+    /// worker calls `init` with its number, on its own thread and inside its
+    /// runtime, to make the handler for its connections.
+    ///
+    /// If a worker dies later on, it triggers `shutdown` and [`Server::join`]
+    /// returns `false`: running on with fewer workers would go unnoticed.
+    pub fn start_with<I, F, Fut>(
+        cfg: ServerConfig,
+        shutdown: Shutdown,
+        init: I,
+    ) -> io::Result<Server>
+    where
+        I: Fn(usize) -> io::Result<F> + Clone + Send + 'static,
+        F: Fn(Conn) -> Fut + Clone + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        // With SO_REUSEPORT a second server would start without an error and
+        // take half of our clients. Without it, this bind fails.
+        drop(std::net::TcpListener::bind(cfg.addr)?);
         let cores = core_affinity::get_core_ids().unwrap_or_default();
         let pin = cfg.workers <= cores.len();
         let (finished_tx, finished) = mpsc::channel();
@@ -166,14 +204,15 @@ impl Server {
                 core,
                 max_conns: cfg.max_conns_per_worker,
                 shutdown: shutdown.clone(),
-                handler: handler.clone(),
             };
+            let init = init.clone();
             let (ready_tx, ready) = mpsc::channel();
             let finished_tx = finished_tx.clone();
             let started = thread::Builder::new()
                 .name(format!("afs-w{i}"))
                 .spawn(move || {
-                    worker.run(ready_tx);
+                    let _watch = DeathWatch(worker.shutdown.clone());
+                    worker.run(ready_tx, || init(i));
                     let _ = finished_tx.send(());
                 })
                 .and_then(|thread| {
@@ -217,21 +256,32 @@ impl Server {
 
 type Ready = io::Result<(SocketAddr, Backend)>;
 
-struct Worker<F> {
+/// Stops the server when a worker ends before it was told to.
+struct DeathWatch(Shutdown);
+
+impl Drop for DeathWatch {
+    fn drop(&mut self) {
+        if !self.0.is_triggered() {
+            eprintln!("afs: worker died, stopping");
+            self.0.trigger();
+        }
+    }
+}
+
+struct Worker {
     addr: SocketAddr,
     io: IoMode,
     core: Option<usize>,
     max_conns: usize,
     shutdown: Shutdown,
-    handler: F,
 }
 
-impl<F, Fut> Worker<F>
-where
-    F: Fn(Conn) -> Fut + Clone + 'static,
-    Fut: Future<Output = ()> + 'static,
-{
-    fn run(self, ready: mpsc::Sender<Ready>) {
+impl Worker {
+    fn run<F, Fut>(&self, ready: mpsc::Sender<Ready>, init: impl FnOnce() -> io::Result<F>)
+    where
+        F: Fn(Conn) -> Fut + Clone + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
         let runtime = match self.build_runtime() {
             Ok(r) => r,
             Err(e) => {
@@ -244,14 +294,16 @@ where
             _ => Backend::Epoll,
         };
         runtime.block_on(async {
-            let bound = match listen(self.addr).await {
-                Ok(l) => l.local_addr().map(|addr| (l, addr)),
-                Err(e) => Err(e),
+            let started = async {
+                let handler = init()?;
+                let listener = listen(self.addr).await?;
+                let addr = listener.local_addr()?;
+                Ok((handler, listener, addr))
             };
-            match bound {
-                Ok((listener, addr)) => {
+            match started.await {
+                Ok((handler, listener, addr)) => {
                     let _ = ready.send(Ok((addr, backend)));
-                    self.accept_loop(listener).await;
+                    self.accept_loop(listener, handler).await;
                 }
                 Err(e) => {
                     let _ = ready.send(Err(e));
@@ -280,16 +332,27 @@ where
     }
 
     /// Accepts until shutdown, then waits for the open connections to end.
-    async fn accept_loop(&self, listener: TcpListener) {
+    async fn accept_loop<F, Fut>(&self, listener: TcpListener, handler: F)
+    where
+        F: Fn(Conn) -> Fut + Clone + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
         let open = Rc::new(OpenConns::default());
         let stopping = Stopping::default();
         let accept = async {
+            let mut logged: Option<Instant> = None;
             loop {
                 match listener.accept().await {
-                    Ok((stream, _)) => self.spawn_conn(stream, &open, &stopping),
+                    Ok((stream, _)) => self.spawn_conn(stream, &handler, &open, &stopping),
                     // Out of file descriptors, most likely. Retrying at once
                     // would spin without freeing any.
-                    Err(_) => compio::time::sleep(ACCEPT_RETRY).await,
+                    Err(e) => {
+                        if logged.is_none_or(|t| t.elapsed() > ACCEPT_LOG_INTERVAL) {
+                            eprintln!("afs: cannot accept connections: {e}");
+                            logged = Some(Instant::now());
+                        }
+                        compio::time::sleep(ACCEPT_RETRY).await;
+                    }
                 }
             }
         };
@@ -299,7 +362,16 @@ where
         open.wait_until_none().await;
     }
 
-    fn spawn_conn(&self, stream: TcpStream, open: &Rc<OpenConns>, stopping: &Stopping) {
+    fn spawn_conn<F, Fut>(
+        &self,
+        stream: TcpStream,
+        handler: &F,
+        open: &Rc<OpenConns>,
+        stopping: &Stopping,
+    ) where
+        F: Fn(Conn) -> Fut + Clone + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
         let count = open.count.get();
         // Refusals take a moment too. Past twice the limit, just hang up.
         if count >= self.max_conns.saturating_mul(2) {
@@ -307,7 +379,7 @@ where
         }
         let _ = stream.set_nodelay(true);
         let place = OpenConns::enter(open);
-        let handler = self.handler.clone();
+        let handler = handler.clone();
         let conn = Conn {
             stream,
             over_limit: count >= self.max_conns,

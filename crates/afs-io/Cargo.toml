@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-compio = { version = "0.19.2", default-features = false, features = ["runtime", "io", "net", "time", "io-uring", "polling"] }
+compio = { version = "0.19.2", default-features = false, features = ["runtime", "io", "fs", "net", "time", "io-uring", "polling"] }
 core_affinity = "0.8.3"
 event-listener = "5.4"
 futures-lite = { version = "2.6", default-features = false, features = ["std"] }
