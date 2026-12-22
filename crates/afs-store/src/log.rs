@@ -178,8 +178,9 @@ impl Log {
         Ok(Log { shared, threads })
     }
 
-    /// Queues a record. `op` receives its number. `after` runs once the index has the change, even if
-    /// nobody waits for the commit any more: locks belong in there.
+    /// Queues a record. `op` receives its number. `after` runs once the index
+    /// has the change, even if nobody waits for the commit any more: locks
+    /// belong in there.
     pub fn append(
         &self,
         op: impl FnOnce(u64) -> Op,

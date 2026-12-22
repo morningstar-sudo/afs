@@ -2,15 +2,15 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use afs_io::{File, OpenOptions};
 use rustix::fs::{AtFlags, CWD, FallocateFlags, OFlags, fallocate, linkat};
 
+use crate::Error;
 use crate::segment::sync_dir;
-use crate::{Error, blocking};
 
 const NUMBER_BITS: u32 = 48;
 /// Blobs whose numbers differ only in the low bits share a directory.
@@ -72,34 +72,27 @@ pub(crate) fn dir_number(id: u64) -> u64 {
 }
 
 /// Gives a complete blob its name, durably if `sync` is set. `new_dir` says
-/// that the caller has not yet published to this directory with success.
-pub(crate) async fn publish(
+/// that the caller has not yet published to this directory with success. When
+/// this fails, the name is as it was before, even if something else has it.
+pub(crate) fn publish(
     root: &Path,
-    file: &File,
+    file: BorrowedFd<'_>,
     id: u64,
     new_dir: bool,
     sync: bool,
 ) -> io::Result<()> {
-    if sync {
-        file.sync_data().await?;
+    if new_dir {
+        create_dir(root, id, sync)?;
     }
-    // Our own descriptor, which stays open even if the caller goes away.
-    let fd = file.as_fd().try_clone_to_owned()?;
-    let root = root.to_owned();
-    blocking(move || {
-        if new_dir {
-            create_dir(&root, id, sync)?;
-        }
-        let unnamed = format!("/proc/self/fd/{}", fd.as_raw_fd());
-        let flags = AtFlags::SYMLINK_FOLLOW;
-        linkat(CWD, unnamed, CWD, path(&root, id), flags)?;
-        if sync {
-            sync_dir(&dir(&root, id))
-        } else {
-            Ok(())
-        }
-    })
-    .await
+    let unnamed = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let path = path(root, id);
+    linkat(CWD, unnamed, CWD, &path, AtFlags::SYMLINK_FOLLOW)?;
+    if sync {
+        sync_dir(&dir(root, id)).inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })?;
+    }
+    Ok(())
 }
 
 fn create_dir(root: &Path, id: u64, sync: bool) -> io::Result<()> {
@@ -114,7 +107,19 @@ fn create_dir(root: &Path, id: u64, sync: bool) -> io::Result<()> {
 
 /// Gives each blob a second ID, as from the first of a pair to the second.
 /// Blobs never change, so there is no need for a second copy of the content.
+/// All names are as they were before if this fails.
 pub(crate) fn link(root: &Path, ids: &[(u64, u64)], sync: bool) -> io::Result<()> {
+    let mut done = 0;
+    let result = link_all(root, ids, sync, &mut done);
+    if result.is_err() {
+        for (_, new) in &ids[..done] {
+            let _ = delete(root, *new);
+        }
+    }
+    result
+}
+
+fn link_all(root: &Path, ids: &[(u64, u64)], sync: bool, done: &mut usize) -> io::Result<()> {
     let mut dirs: Vec<u64> = ids.iter().map(|(_, new)| *new).collect();
     dirs.dedup_by_key(|id| dir_number(*id));
     for id in &dirs {
@@ -125,12 +130,17 @@ pub(crate) fn link(root: &Path, ids: &[(u64, u64)], sync: bool) -> io::Result<()
         match fs::hard_link(&old, &new) {
             // A file can only have so many names.
             Err(e) if e.kind() == io::ErrorKind::TooManyLinks => {
-                fs::copy(&old, &new)?;
+                let mut to = fs::File::create_new(&new)?;
+                *done += 1;
+                io::copy(&mut fs::File::open(&old)?, &mut to)?;
                 if sync {
-                    fs::File::open(&new)?.sync_data()?;
+                    to.sync_data()?;
                 }
             }
-            result => result?,
+            result => {
+                result?;
+                *done += 1;
+            }
         }
     }
     for id in dirs.iter().filter(|_| sync) {

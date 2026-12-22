@@ -8,13 +8,14 @@ use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use common::{call, hash, read_reply, sign, unix_now};
 
 #[derive(Debug)]
 struct Call {
+    thread: String,
     text: String,
     /// Lines of the trace.
     begin: usize,
@@ -42,6 +43,7 @@ fn parse(trace: &str) -> Vec<Call> {
             n
         };
         calls.push(Call {
+            thread: thread.to_owned(),
             text: text.to_owned(),
             begin: n,
             end,
@@ -96,24 +98,26 @@ fn post(c: &mut TcpStream, path: &str, query: &str, body: &str) -> String {
     reply.text().to_owned()
 }
 
-#[test]
-fn answers_come_after_syncs() {
-    let has_strace = Command::new("strace").arg("-V").output().is_ok();
-    if !has_strace {
+/// Whether the tests here can run.
+fn has_strace() -> bool {
+    let found = Command::new("strace").arg("-V").output().is_ok();
+    if !found {
         assert!(std::env::var_os("CI").is_none(), "strace is missing");
         eprintln!("skipped, as there is no strace");
-        return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let trace = tempfile::NamedTempFile::new().unwrap();
+    found
+}
+
+/// Starts a server with its calls written to `trace`.
+fn start(dir: &Path, trace: &Path, settings: &[(&str, &str)]) -> (Child, TcpStream) {
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = free.local_addr().unwrap();
     drop(free);
-    let mut server = Command::new("strace")
+    let server = Command::new("strace")
         .args(["-f", "-y", "-s", "40", "-e"])
-        .arg("trace=fdatasync,fsync,linkat,link,pwrite64,sendto,write,renameat2")
+        .arg("trace=fdatasync,fsync,linkat,link,pwrite64,sendto,write,renameat2,unlink")
         .arg("-o")
-        .arg(trace.path())
+        .arg(trace)
         .arg(env!("CARGO_BIN_EXE_afs"))
         .envs([
             ("AFS_ACCESS_KEY", "key"),
@@ -123,11 +127,72 @@ fn answers_come_after_syncs() {
             ("AFS_WORKERS", "1"),
         ])
         .env("AFS_ADDR", addr.to_string())
-        .env("AFS_DATA", dir.path())
+        .env("AFS_DATA", dir)
+        .envs(settings.iter().copied())
         .spawn()
         .unwrap();
+    (server, connect(addr))
+}
 
-    let mut c = connect(addr);
+/// Ends it, and returns all of its calls.
+fn stop(mut server: Child, trace: &Path) -> Vec<Call> {
+    let text = std::fs::read_to_string(trace).unwrap();
+    let pid = text.split_whitespace().next().unwrap();
+    let killed = Command::new("kill").arg(pid).status().unwrap();
+    assert!(killed.success());
+    assert!(server.wait().unwrap().success());
+    parse(&std::fs::read_to_string(trace).unwrap())
+}
+
+/// Even when writes do not wait for the disk, what was safe there must stay so
+/// when it is moved, and so must what a newer record replaces.
+#[test]
+fn cleaning_syncs_before_it_deletes() {
+    if !has_strace() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let settings = [("AFS_SYNC", "none"), ("AFS_SEGMENT_SIZE", "1MiB")];
+    let (server, mut c) = start(dir.path(), trace.path(), &settings);
+    assert_eq!(call(&mut c, "PUT", "/bkt", &[], b"").status, 200);
+    let data = vec![1; 100_000];
+    let segment = |n: u32| dir.path().join(format!("log/{n:08}.seg"));
+    let begin = Instant::now();
+    while segment(2).exists() || !segment(3).exists() {
+        assert_eq!(call(&mut c, "PUT", "/bkt/k", &[], &data).status, 200);
+        assert!(begin.elapsed() < Duration::from_secs(30), "no cleaning");
+    }
+    let calls = stop(server, trace.path());
+    let deleted = |n: u32| {
+        let name = format!("{n:08}.seg");
+        let found = calls
+            .iter()
+            .find(|c| c.text.contains("unlink(") && c.text.contains(&name));
+        found.expect("it is gone").begin
+    };
+    // The thread that writes the log only syncs segments that are full, so
+    // look for one by the thread that deletes.
+    for n in 1..=2 {
+        let by = calls.iter().find(|c| c.begin == deleted(n)).unwrap();
+        let synced = calls.iter().any(|c| {
+            c.thread == by.thread
+                && (deleted(n - 1)..deleted(n)).contains(&c.begin)
+                && c.text.contains("fdatasync(")
+                && c.text.contains("/log/")
+        });
+        assert!(synced, "segment {n}");
+    }
+}
+
+#[test]
+fn answers_come_after_syncs() {
+    if !has_strace() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let trace = tempfile::NamedTempFile::new().unwrap();
+    let (server, mut c) = start(dir.path(), trace.path(), &[]);
     let lines = |path: &Path| std::fs::read_to_string(path).unwrap().lines().count();
     let mut marks = vec![];
     let mut mark = || {
@@ -172,13 +237,7 @@ fn answers_come_after_syncs() {
     assert_eq!(call(&mut c, "DELETE", "/bkt/small", &[], b"").status, 204);
     mark();
 
-    let trace_text = std::fs::read_to_string(trace.path()).unwrap();
-    let pid = trace_text.split_whitespace().next().unwrap();
-    let killed = Command::new("kill").arg(pid).status().unwrap();
-    assert!(killed.success());
-    assert!(server.wait().unwrap().success());
-
-    let calls = parse(&std::fs::read_to_string(trace.path()).unwrap());
+    let calls = stop(server, trace.path());
     let log: [&[&str]; 2] = [&["pwrite64(", "/log/", ".seg"], &["fdatasync(", "/log/"]];
     let ok: &[&str] = &["HTTP/1.1 20"];
     let blob: [&[&str]; 3] = [

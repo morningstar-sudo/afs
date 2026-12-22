@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -251,7 +252,8 @@ impl Store {
             index.blob_deleted(id)?;
         }
         let next_seq = last_seq + SEQ_GAP;
-        let mut first_blob = next_seq;
+        // Copies take a number for each blob, but only one record.
+        let mut first_blob = next_seq.max(index.last_blob_number()? + 1);
         for id in blob::newest(&blob_dir)? {
             first_blob = first_blob.max(blob::number(id) + 1);
             if !index.is_live_blob(id)? {
@@ -441,6 +443,14 @@ impl Published {
     pub fn keep(&mut self) {
         self.kept = true;
     }
+
+    /// Passes on how it went to give these blobs their names. If that failed,
+    /// the names may belong to others, and nothing must be deleted. Call this
+    /// right where it is known, as the request may be gone by then.
+    fn made_by(mut self, result: io::Result<()>) -> io::Result<Self> {
+        self.kept = result.is_err();
+        result.map(|()| self)
+    }
 }
 
 impl Drop for Published {
@@ -539,6 +549,11 @@ impl StoreWorker {
     #[cfg(test)]
     pub fn close_for_test(&self) {
         self.store.close().unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn next_blob(&self) -> &Cell<u64> {
+        &self.next_blob
     }
 
     pub fn bucket(&self, name: &str) -> Option<Arc<Bucket>> {
@@ -725,9 +740,8 @@ impl StoreWorker {
             let ids = old.zip(&published.blobs).map(|(old, new)| (old.id, new.id));
             let ids: Vec<_> = ids.collect();
             let (dir, sync) = (self.blob_dir.clone(), self.store.options.sync);
-            let linked = blocking(move || blob::link(&dir, &ids, sync)).await;
-            linked.map_err(full_or_io)?;
-            Incoming::Linked(published)
+            let linked = blocking(move || published.made_by(blob::link(&dir, &ids, sync)));
+            Incoming::Linked(linked.await.map_err(full_or_io)?)
         };
         Ok(Upload {
             size,
@@ -754,9 +768,17 @@ impl StoreWorker {
         let published = self.published(vec![BlobRef { id, size }]);
         let dir = Some(blob::dir_number(id));
         let new_dir = self.published_dir.get() != dir;
-        blob::publish(&self.blob_dir, file, id, new_dir, self.store.options.sync)
-            .await
-            .map_err(full_or_io)?;
+        let sync = self.store.options.sync;
+        if sync {
+            file.sync_data().await.map_err(full_or_io)?;
+        }
+        // Our own descriptor, which stays open even if the caller goes away.
+        let fd = file.as_fd().try_clone_to_owned()?;
+        let root = self.blob_dir.clone();
+        let named = blocking(move || {
+            published.made_by(blob::publish(&root, fd.as_fd(), id, new_dir, sync))
+        });
+        let published = named.await.map_err(full_or_io)?;
         self.published_dir.set(dir);
         Ok(published)
     }

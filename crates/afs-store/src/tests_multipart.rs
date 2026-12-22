@@ -326,3 +326,101 @@ fn racing_parts_completions_and_aborts() {
     drop::<Arc<Store>>(store);
     check_rebuild(&options);
 }
+
+#[test]
+fn blob_numbers_of_the_living_are_not_used_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let high = 50_000_000;
+    with_store(dir.path(), async |w| {
+        w.create_bucket("b", 1).await.unwrap();
+        // Copies use up blob numbers faster than records are written.
+        w.next_blob().set(high);
+        put(&w, "b", b"kept", &content(200_000, 1)).await;
+        // Each one in a directory of its own, of which nothing remains.
+        for n in 1..=3 {
+            w.next_blob().set(high + n * 100_000);
+            put(&w, "b", b"gone", &content(200_000, 2)).await;
+        }
+        delete(&w, "b", b"gone").await;
+        wait_for_blob_files(dir.path(), 1).await;
+    });
+    with_store(dir.path(), async |w| {
+        assert!(w.next_blob().get() > high);
+    });
+}
+
+#[test]
+fn what_has_a_name_already_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = content(200_000, 1);
+    with_store(dir.path(), async |w| {
+        w.create_bucket("b", 1).await.unwrap();
+        let bucket = w.bucket("b").unwrap();
+        let taken = w.next_blob().get();
+        put(&w, "b", b"kept", &data).await;
+        let id = begin(&w, "b", b"source").await;
+        for number in [1, 2] {
+            part(&w, "b", b"source", id, number, &data).await.unwrap();
+        }
+        complete(&w, "b", b"source", id, &[1, 2]).await.unwrap();
+
+        w.next_blob().set(taken);
+        let mut content = w.upload(200_000).await.unwrap();
+        for chunk in data.chunks(100_000) {
+            content.write(chunk.to_vec()).await.unwrap();
+        }
+        let failed = w.commit(&bucket, b"new", content, new_meta(1), |_| true);
+        assert!(failed.await.is_err());
+        // Of this one, the first blob has a free number.
+        w.next_blob().set(taken - 1);
+        let source = w.get_source(&bucket, b"source").await.unwrap().unwrap();
+        assert!(w.copy(&source).await.is_err());
+        drop(source);
+        afs_io::sleep(Duration::from_millis(100)).await;
+        assert_eq!(blob_files(dir.path()), 3);
+    });
+    with_store(dir.path(), async |w| {
+        assert_eq!(get(&w, "b", b"kept").await.unwrap(), data);
+    });
+}
+
+#[test]
+fn buckets_deleted_during_a_completion_do_not_hang() {
+    let dir = tempfile::tempdir().unwrap();
+    with_store(dir.path(), async |w| {
+        for n in 0..300u64 {
+            w.create_bucket("b", 1).await.unwrap();
+            let id = begin(&w, "b", b"k").await;
+            part(&w, "b", b"k", id, 1, b"x").await.unwrap();
+            // One of them begins a little later.
+            let wait = async |time| {
+                let begin = std::time::Instant::now();
+                while begin.elapsed() < Duration::from_micros(time) {
+                    afs_io::sleep(Duration::ZERO).await;
+                }
+            };
+            let write = async {
+                wait(n % 100 * 3).await;
+                match n % 3 {
+                    0 => part(&w, "b", b"k", id, 1, b"y").await.is_ok_and(|()| false),
+                    _ => complete(&w, "b", b"k", id, &[1]).await.is_ok(),
+                }
+            };
+            let delete_it = async {
+                wait(n / 100 * 40).await;
+                w.delete_bucket("b").await
+            };
+            let both = futures_util::future::join(write, delete_it);
+            let limit = std::time::Instant::now() + Duration::from_secs(5);
+            let (completed, deleted) = afs_io::timeout_at(limit, both).await.expect("it hangs");
+            match deleted {
+                Ok(()) => assert!(!completed),
+                Err(e) => {
+                    assert!(matches!(e, Error::BucketNotEmpty), "{e}");
+                    delete(&w, "b", b"k").await;
+                    w.delete_bucket("b").await.unwrap();
+                }
+            }
+        }
+    });
+}

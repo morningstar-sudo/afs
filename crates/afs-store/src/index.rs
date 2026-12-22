@@ -23,12 +23,12 @@ use rocksdb::{
     ReadTier, WriteBatch, WriteOptions,
 };
 
-use crate::Error;
 use crate::record::{
     BlobRef, BucketMeta, Entry, ObjectMeta, Op, PartMeta, Place, Reader, UploadMeta, Value,
     encode_entry, put_u32, put_u64,
 };
 use crate::recover::{Applied, Position};
+use crate::{Error, blob};
 
 const POSITION: u8 = 0;
 const BUCKET: u8 = 1;
@@ -369,6 +369,29 @@ impl Index {
     pub fn is_live_blob(&self, id: u64) -> Result<bool, Error> {
         let key = tagged(LIVE_BLOB, &id.to_be_bytes());
         Ok(self.db.get_pinned(key)?.is_some())
+    }
+
+    /// The highest number of all blobs in use, whatever their stream.
+    pub fn last_blob_number(&self) -> Result<u64, Error> {
+        let mut options = ReadOptions::default();
+        options.set_iterate_lower_bound([LIVE_BLOB]);
+        options.set_iterate_upper_bound(after_prefix(&[LIVE_BLOB]));
+        let mut it = self.db.raw_iterator_opt(options);
+        let mut highest = 0;
+        it.seek_to_last();
+        while let Some(key) = it.key() {
+            let id = key[1..].try_into().map_err(|_| unreadable())?;
+            let id = u64::from_be_bytes(id);
+            highest = highest.max(blob::number(id));
+            // To the last one of the stream before.
+            let first_of_stream = id - blob::number(id);
+            let Some(before) = first_of_stream.checked_sub(1) else {
+                break;
+            };
+            it.seek_for_prev(tagged(LIVE_BLOB, &before.to_be_bytes()));
+        }
+        it.status()?;
+        Ok(highest)
     }
 
     /// Forgets a blob whose file is gone.

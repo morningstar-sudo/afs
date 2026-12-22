@@ -2,6 +2,8 @@
 //!
 //! Locks are always taken in this order: the upload, then the part or the
 //! object. Parts share the lock of their upload, all else needs it alone.
+//! `begin_write` comes before the lock of the upload: who deletes a bucket
+//! holds off new writes, and then needs that lock to abort its uploads.
 
 use std::sync::Arc;
 
@@ -74,10 +76,10 @@ impl StoreWorker {
             blobs: blobs.refs(),
         };
         let part_key = index::part_key(id, number);
+        let writing = self.begin_write(bucket).await?;
         let locks = self.locks();
         let upload_guard = locks.lock_shared(&index::upload_lock(id)).await;
         let guard = locks.lock(&part_key).await;
-        let writing = self.begin_write(bucket).await?;
         self.find_upload(bucket, key, id).await?;
         let op = Op::Part {
             upload: id,
@@ -105,6 +107,7 @@ impl StoreWorker {
         decide: impl FnOnce(&UploadMeta, &[(u16, PartMeta)]) -> Result<(NewMeta, Vec<u16>), E>,
         check: impl FnOnce(Option<&ObjectMeta>) -> bool,
     ) -> Result<ObjectMeta, E> {
+        let writing = self.begin_write(bucket).await?;
         let upload_guard = self.locks().lock(&index::upload_lock(id)).await;
         let upload = self.find_upload(bucket, key, id).await?;
         let parts = self.parts(id).await?;
@@ -126,7 +129,6 @@ impl StoreWorker {
 
         let object_key = index::object_key(bucket.id, key);
         let guard = self.locks().lock(&object_key).await;
-        let writing = self.begin_write(bucket).await?;
         let old = self.lookup::<ObjectMeta>(&object_key).await?;
         if !check(old.as_ref().map(|e| &e.value)) {
             return Err(Error::ConditionFailed.into());

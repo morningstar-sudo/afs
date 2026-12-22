@@ -91,8 +91,17 @@ impl Cleaner {
         let thread = std::thread::Builder::new()
             .name("clean".into())
             .spawn(move || {
-                if let Err(Stop::Failed(e)) = cleaning.run() {
-                    eprintln!("afs: the log is not cleaned any more, restart to try again: {e}");
+                let mut failed = 0;
+                while let Err(Stop::Failed(e)) = cleaning.run() {
+                    if matches!(e, Error::Corrupt { .. }) {
+                        eprintln!("afs: the log is not cleaned any more: {e}");
+                        return;
+                    }
+                    // Such as a full disk. What was done so far stays right.
+                    if failed % 600 == 0 {
+                        eprintln!("afs: cannot clean the log, trying again: {e}");
+                    }
+                    failed += 1;
                 }
             })?;
         Ok(Cleaner {
@@ -193,6 +202,13 @@ impl Cleaning {
         }
         if let Some(commit) = last {
             commit.wait_blocking();
+        }
+        // What was moved, and what replaced the rest, must be on disk first,
+        // even if writes do not wait for that. It is all in the index, so no
+        // later than where that ends, and full segments are synced already.
+        if let Some(position) = self.index.position()? {
+            let newest = segment::path(&self.config.log_dir, position.end.segment);
+            File::open(newest)?.sync_data()?;
         }
         // After a crash, the index must neither refer to this segment nor want
         // to read the log from there.

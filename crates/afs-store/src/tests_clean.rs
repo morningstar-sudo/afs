@@ -219,3 +219,35 @@ fn a_damaged_segment_is_not_deleted() {
     drop(store);
     assert_eq!(segments(&options)[0], 0);
 }
+
+#[test]
+fn cleaning_goes_on_after_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        clean: false,
+        ..cleaning(dir.path())
+    };
+    let store = Store::open(options.clone()).unwrap();
+    afs_io::block_on(async {
+        let w = store.worker(0);
+        w.create_bucket("b", 1).await.unwrap();
+        for round in 0..100 {
+            put(&w, "b", b"filler", &content(100_000, round)).await;
+        }
+    });
+    store.close().unwrap();
+    drop(store);
+    let options = Options {
+        clean: true,
+        ..options
+    };
+    let store = Store::open(options.clone()).unwrap();
+    let path = segment::path(&dir.path().join("log"), 0);
+    let away = dir.path().join("away");
+    // Before the first round of cleaning.
+    std::fs::rename(&path, &away).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    std::fs::rename(&away, &path).unwrap();
+    afs_io::block_on(wait_until_clean(&options, 100_000));
+    drop(store);
+}
