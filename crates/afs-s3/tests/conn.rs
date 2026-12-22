@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use afs_auth::Verifier;
@@ -282,4 +283,43 @@ fn shutdown_closes_idle_connections() {
         assert!(r.server.join(Duration::from_secs(5)));
         assert!(start.elapsed() < Duration::from_secs(1));
     }
+}
+
+#[test]
+fn pipelining_flood_does_not_starve_others() {
+    on_both(10, Limits::default(), |r| {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut sender = connect(r);
+        let mut receiver = sender.try_clone().unwrap();
+        let flood = {
+            let stop = stop.clone();
+            let batch = GET.repeat(2000);
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(4);
+                while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                    if sender.write_all(&batch).is_err() {
+                        break;
+                    }
+                }
+                // Drops the backlog instead of waiting for all its answers.
+                let _ = sender.shutdown(std::net::Shutdown::Both);
+            })
+        };
+        let drain = std::thread::spawn(move || {
+            let mut buf = vec![0; 1 << 20];
+            while receiver.read(&mut buf).is_ok_and(|n| n > 0) {}
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        for _ in 0..5 {
+            let mut c = connect(r);
+            c.write_all(GET).unwrap();
+            assert_eq!(read_reply(&mut c, true).status, 403);
+        }
+        let took = start.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        flood.join().unwrap();
+        drain.join().unwrap();
+        assert!(took < Duration::from_secs(1), "waited {took:?}");
+    });
 }

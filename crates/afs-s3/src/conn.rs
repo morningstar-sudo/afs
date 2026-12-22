@@ -7,7 +7,7 @@ use afs_http::{BodyLen, MAX_HEAD, ParseError, parse_head, write_head};
 use afs_io::{
     AsyncReadExt, AsyncWrite, AsyncWriteExt, BufResult, Conn, Stopping, TcpStream, timeout_at,
 };
-use futures_lite::future::or;
+use futures_lite::future::{or, yield_now};
 
 use crate::error::S3Error;
 use crate::{Response, Service, respond_error};
@@ -15,6 +15,8 @@ use crate::{Response, Service, respond_error};
 const READ_SIZE: usize = 8 * 1024;
 /// How long a refused client may keep sending before we hang up on it.
 const LINGER: Duration = Duration::from_secs(1);
+/// Reads and writes a connection may do before others get a turn.
+const TURN: u32 = 16;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -45,6 +47,7 @@ pub async fn serve_conn(svc: Arc<Service>, conn: Conn, limits: Limits) {
         limits,
         input: Vec::new(),
         output: Vec::new(),
+        ops: 0,
     };
     let outcome = if conn.over_limit {
         Err(End::Refuse(S3Error::SLOW_DOWN))
@@ -74,6 +77,7 @@ struct Session {
     /// Bytes received and not yet used. May hold several requests.
     input: Vec<u8>,
     output: Vec<u8>,
+    ops: u32,
 }
 
 impl Session {
@@ -147,7 +151,18 @@ impl Session {
         Ok(body_len)
     }
 
+    /// Lets other connections run now and then. On epoll, a read or write that
+    /// can finish at once does so without giving up the thread, so one busy
+    /// client could otherwise keep the whole worker to itself.
+    async fn take_turn(&mut self) {
+        self.ops = self.ops.wrapping_add(1);
+        if self.ops.is_multiple_of(TURN) {
+            yield_now().await;
+        }
+    }
+
     async fn read_more(&mut self, deadline: Instant) -> Result<(), End> {
+        self.take_turn().await;
         let mut buf = std::mem::take(&mut self.input);
         buf.reserve(READ_SIZE);
         let read = timeout_at(deadline, self.stream.append(buf)).await;
@@ -180,6 +195,7 @@ impl Session {
     }
 
     async fn flush(&mut self, deadline: Instant) -> Result<(), End> {
+        self.take_turn().await;
         let buf = std::mem::take(&mut self.output);
         let write = timeout_at(deadline, self.stream.write_all(buf)).await;
         let BufResult(done, buf) = write.map_err(|_| End::Hangup)?;
