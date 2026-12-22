@@ -146,6 +146,7 @@ Mỗi worker có hạn mức buffer và connection cố định. Vượt hạn m
 - **Loại bản ghi:** tạo bucket, xóa bucket, put, delete, tạo multipart, part, hoàn tất, hủy.
 - **RocksDB** lưu key → metadata, số thứ tự và vị trí dữ liệu. WAL của nó tắt, vì log đã làm việc đó; nhờ vậy không ghi hai lần. Các column family được flush nguyên tử.
 - **Một RocksDB dùng chung cho mọi bucket.** Key có dạng `<mã bucket 8 byte><key object>`, nên key của một bucket nằm liền nhau và có bloom filter theo tiền tố bucket. Không tạo column family theo bucket, vì mỗi cái cần memtable và file riêng. Nếu benchmark cho thấy các bucket làm chậm nhau thì chia thành số shard cố định theo hash.
+- **Cách ly giữa các bucket:** mã bucket không bao giờ cấp lại; key RocksDB chỉ được tạo ở một hàm duy nhất; mọi lần quét đặt `iterate_upper_bound`; token phân trang chỉ chứa key, còn mã bucket luôn lấy từ bucket đã kiểm tra quyền. Có test cho các bucket có mã liền kề và token bị sửa.
 - **Commit:** ghi blob → `fdatasync` blob → `fsync` thư mục blob → ghi bản ghi log → `fdatasync` log → cập nhật RocksDB → trả lời. Các PUT đang chờ trên cùng worker dùng chung một lần `fdatasync` log.
 - **Ghi đè đồng thời:** cập nhật metadata giữ khóa theo key; số thứ tự lớn hơn thắng. Delete để lại dấu xóa kèm số thứ tự, chỉ dọn sau checkpoint, để PUT cũ đến muộn không làm object sống lại.
 - **`If-None-Match: *`:** giữ chỗ key trong RAM từ lúc kiểm tra tới khi commit xong.
