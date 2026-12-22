@@ -19,7 +19,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - name: cargo test
+        run: |
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log && exit
+          # Shown on the page of the run, which anybody can read.
+          grep -A4 "panicked at" test.log | head -c 3000 | sed 's/%/%25/g' |
+            awk '{ printf "%s%%0A", $0 } END { print "" }' | sed 's/^/::error title=tests::/'
+          exit 1
   e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
