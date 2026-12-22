@@ -24,7 +24,7 @@ use event_listener::Event;
 use futures_lite::future::or;
 
 pub use compio::buf::BufResult;
-pub use compio::io::{AsyncRead, AsyncWriteExt};
+pub use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub use compio::net::TcpStream;
 pub use compio::time::timeout_at;
 
@@ -66,6 +66,36 @@ pub struct Conn {
     pub stream: TcpStream,
     /// The worker is full: the handler should refuse and close.
     pub over_limit: bool,
+    /// Set when the server is stopping. Finish the request at hand and close.
+    pub stopping: Stopping,
+}
+
+/// The shutdown signal as seen inside one worker. Unlike [`Shutdown`], waiting
+/// on it takes no lock that other cores use.
+#[derive(Clone, Default)]
+pub struct Stopping(Rc<StoppingState>);
+
+#[derive(Default)]
+struct StoppingState {
+    set: Cell<bool>,
+    event: Event,
+}
+
+impl Stopping {
+    pub fn is_set(&self) -> bool {
+        self.0.set.get()
+    }
+
+    pub async fn wait(&self) {
+        while !self.is_set() {
+            self.0.event.listen().await;
+        }
+    }
+
+    fn set(&self) {
+        self.0.set.set(true);
+        self.0.event.notify(usize::MAX);
+    }
 }
 
 /// Tells every worker to stop. Can be triggered from any thread.
@@ -252,10 +282,11 @@ where
     /// Accepts until shutdown, then waits for the open connections to end.
     async fn accept_loop(&self, listener: TcpListener) {
         let open = Rc::new(OpenConns::default());
+        let stopping = Stopping::default();
         let accept = async {
             loop {
                 match listener.accept().await {
-                    Ok((stream, _)) => self.spawn_conn(stream, &open),
+                    Ok((stream, _)) => self.spawn_conn(stream, &open, &stopping),
                     // Out of file descriptors, most likely. Retrying at once
                     // would spin without freeing any.
                     Err(_) => compio::time::sleep(ACCEPT_RETRY).await,
@@ -264,10 +295,11 @@ where
         };
         or(accept, self.shutdown.wait()).await;
         drop(listener);
+        stopping.set();
         open.wait_until_none().await;
     }
 
-    fn spawn_conn(&self, stream: TcpStream, open: &Rc<OpenConns>) {
+    fn spawn_conn(&self, stream: TcpStream, open: &Rc<OpenConns>, stopping: &Stopping) {
         let count = open.count.get();
         // Refusals take a moment too. Past twice the limit, just hang up.
         if count >= self.max_conns.saturating_mul(2) {
@@ -279,6 +311,7 @@ where
         let conn = Conn {
             stream,
             over_limit: count >= self.max_conns,
+            stopping: stopping.clone(),
         };
         // The runtime catches a panic in here, and `place` is still dropped.
         compio::runtime::spawn(async move {
