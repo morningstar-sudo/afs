@@ -107,7 +107,9 @@ pub fn read_reply(c: &mut TcpStream, has_body: bool) -> Reply {
     }
     let head = String::from_utf8(head).unwrap();
     let mut reply = Reply {
-        status: head[9..12].parse().unwrap(),
+        status: head[9..12]
+            .parse()
+            .unwrap_or_else(|_| panic!("not an answer: {head:?}")),
         head,
         body: vec![],
     };

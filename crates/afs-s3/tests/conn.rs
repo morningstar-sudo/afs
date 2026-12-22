@@ -192,11 +192,13 @@ fn client_disconnect_midway() {
             connect(r).write_all(&GET[..12]).unwrap();
         }
         // Earlier connections may still be closing, so allow a few refusals.
+        // These may look like a reset, as nobody reads the request.
         let served = (0..50).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
             let mut c = connect(r);
-            c.write_all(GET).unwrap();
-            read_reply(&mut c, true).status == 403
+            let mut begin = *b"HTTP/1.1 ...";
+            let sent = c.write_all(GET);
+            sent.and_then(|()| c.read_exact(&mut begin)).is_ok() && begin.ends_with(b"403")
         });
         assert!(served);
     });
