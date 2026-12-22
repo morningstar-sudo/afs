@@ -8,6 +8,7 @@ mod conditions;
 mod conn;
 mod copy;
 mod error;
+mod hashing;
 mod list;
 mod multipart;
 mod object;
@@ -27,6 +28,7 @@ use afs_http::Head;
 use afs_store::{Object, StoreWorker};
 use body::Body;
 use error::S3Error;
+use hashing::Md5Queue;
 use request::Request;
 
 pub use conn::{Limits, serve_conn};
@@ -55,6 +57,7 @@ pub struct Worker {
     service: Arc<Service>,
     store: Rc<StoreWorker>,
     uploads: Cell<usize>,
+    md5s: Md5Queue,
 }
 
 pub(crate) struct Response {
@@ -112,6 +115,7 @@ impl Worker {
             service,
             store,
             uploads: Cell::new(0),
+            md5s: Md5Queue::default(),
         }
     }
 

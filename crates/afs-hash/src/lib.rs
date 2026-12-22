@@ -4,9 +4,11 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 
+mod md5;
 mod stream;
 
-pub use stream::{Crc, CrcKind, Md5, Sha1, Sha256, crc_combine, crc32c};
+pub use md5::Md5;
+pub use stream::{Crc, CrcKind, Sha1, Sha256, crc_combine, crc32c};
 
 /// SHA-256 of the empty string.
 pub const EMPTY_SHA256: [u8; 32] = [

@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::body::Body;
 use crate::error::S3Error;
+use crate::hashing::Md5Queue;
 use crate::request::{Request, text};
 
 /// Header names. The place in this list is what the store keeps, so new ones
@@ -232,6 +233,18 @@ impl Digests {
             other.update(data);
         }
         self.hasher.update(data);
+    }
+
+    /// Like `update`, but computes the MD5 together with those of others.
+    pub async fn update_with(&mut self, md5s: &Md5Queue, data: Vec<u8>) -> Vec<u8> {
+        let md5 = self.md5.take();
+        self.update(&data);
+        let Some(md5) = md5 else {
+            return data;
+        };
+        let (md5, data) = md5s.update(md5, data).await;
+        self.md5 = Some(md5);
+        data
     }
 
     /// Call this once all of the content was passed to `update`. The body is

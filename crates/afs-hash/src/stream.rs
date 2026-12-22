@@ -30,12 +30,6 @@ digest!(
     sha1::Sha1,
     20
 );
-digest!(
-    /// For ETags and `Content-MD5` only.
-    Md5,
-    md5::Md5,
-    16
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrcKind {

@@ -185,7 +185,7 @@ impl Worker {
             if buf.is_empty() {
                 break;
             }
-            digests.update(&buf);
+            buf = digests.update_with(&self.md5s, buf).await;
             buf = upload.write(buf).await?;
         }
         let verified = digests.finish(match &source {
