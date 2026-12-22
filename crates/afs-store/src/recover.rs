@@ -56,6 +56,7 @@ pub(crate) fn replay(
     segment_size: u32,
     mut apply: impl FnMut(Replayed) -> Result<(), Error>,
 ) -> Result<BTreeMap<u16, StreamEnd>, Error> {
+    segment::delete_spares(log_dir)?;
     let mut segments: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     for (stream, n) in segment::list(log_dir)? {
         segments.entry(stream).or_default().push(n);
@@ -390,7 +391,9 @@ mod tests {
         }
 
         fn segment(&mut self, stream: u16, number: u32, groups: &[&[u64]]) {
-            segment::create(self.dir.path(), stream, number, 1, SIZE).unwrap();
+            let hurry = std::sync::atomic::AtomicBool::new(true);
+            segment::prepare(self.dir.path(), stream, number, 1, SIZE, &hurry).unwrap();
+            segment::name(self.dir.path(), stream, number).unwrap();
             let mut bytes = vec![0; DATA_START as usize];
             self.ends.clear();
             for group in groups {

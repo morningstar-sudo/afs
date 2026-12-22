@@ -1,18 +1,21 @@
-//! Log files. Each worker appends to its own stream of numbered segments.
+//! Log files. Each log is a stream of numbered segments.
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use afs_hash::crc32c;
-use rustix::fs::{FallocateFlags, fallocate};
+use rustix::fs::{CWD, FallocateFlags, RenameFlags, fallocate, renameat_with};
 
 use crate::record::{Reader, put_u32};
 
 /// Records begin after this many bytes.
 pub(crate) const DATA_START: u32 = 64;
+const SPARE: &str = "next";
+const ZEROS: usize = 1 << 20;
 const MAGIC: u64 = u64::from_le_bytes(*b"AFSSEG1\0");
 
 pub(crate) fn path(log_dir: &Path, stream: u16, segment: u32) -> PathBuf {
@@ -44,22 +47,63 @@ fn header(stream: u16, segment: u32, generation: u32) -> Vec<u8> {
     h
 }
 
-/// Creates a segment at its full size, durably.
-pub(crate) fn create(
+/// Segments in preparation, which hold nothing yet, have another name.
+fn spare_path(log_dir: &Path, stream: u16, segment: u32) -> PathBuf {
+    path(log_dir, stream, segment).with_extension(SPARE)
+}
+
+/// Makes a segment durably, but for its name. Its space is written once now,
+/// as that makes later syncs twice as fast: the file system then has nothing
+/// of its own to write. `hurry` cuts this short.
+pub(crate) fn prepare(
     log_dir: &Path,
     stream: u16,
     segment: u32,
     generation: u32,
     size: u32,
-) -> io::Result<()> {
+    hurry: &AtomicBool,
+) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
-        .create_new(true)
-        .open(path(log_dir, stream, segment))?;
+        .create(true)
+        .truncate(true)
+        .open(spare_path(log_dir, stream, segment))?;
     fallocate(&file, FallocateFlags::empty(), 0, size.into())?;
     file.write_all_at(&header(stream, segment, generation), 0)?;
+    let zeros = vec![0; ZEROS];
+    let mut at = u64::from(DATA_START);
+    while at < size.into() && !hurry.load(Ordering::Relaxed) {
+        let n = zeros.len().min((u64::from(size) - at) as usize);
+        file.write_all_at(&zeros[..n], at)?;
+        // Bit by bit, so that the syncs of others do not have to wait long.
+        file.sync_data()?;
+        at += n as u64;
+    }
     file.sync_all()?;
+    Ok(file)
+}
+
+/// Gives a prepared segment its name, durably. Never replaces a segment.
+pub(crate) fn name(log_dir: &Path, stream: u16, segment: u32) -> io::Result<()> {
+    renameat_with(
+        CWD,
+        spare_path(log_dir, stream, segment),
+        CWD,
+        path(log_dir, stream, segment),
+        RenameFlags::NOREPLACE,
+    )?;
     sync_dir(log_dir)
+}
+
+/// Deletes segments that were being prepared when the server stopped.
+pub(crate) fn delete_spares(log_dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(log_dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == SPARE) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// Every segment gets a random generation, which all of its records repeat.

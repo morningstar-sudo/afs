@@ -6,11 +6,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use afs_io::{AsyncReadAtExt, AsyncWriteAtExt, BufResult, File, IntoInner, IoBuf, sleep, spawn};
+use afs_io::{AsyncReadAtExt, AsyncWriteAtExt, BufResult, File, IntoInner, IoBuf, sleep};
 use arc_swap::ArcSwap;
 use rocksdb::WriteBatch;
 
@@ -24,7 +25,7 @@ use crate::{Error, blob, blocking, segment};
 /// Objects up to this size live in the log.
 const INLINE_MAX: u64 = 128 * 1024;
 const FORMAT: &str = "afs 1\n";
-/// Kept free besides one segment for each worker, so that deleting always
+/// Kept free besides two segments for each log, so that deleting always
 /// works.
 const RESERVE: u64 = 256 << 20;
 /// Numbers skipped on start. Those used before a crash but never written to
@@ -36,6 +37,8 @@ const MAX_OPEN_SEGMENTS: usize = 256;
 pub struct Options {
     pub dir: PathBuf,
     pub workers: usize,
+    /// Logs shared by the workers. Few are best: more writes share a sync.
+    pub logs: usize,
     /// Wait until the disk has the data before a write counts as done.
     pub sync: bool,
     /// Bytes of memory for the cache of the index.
@@ -48,6 +51,7 @@ impl Options {
         Options {
             dir: dir.into(),
             workers: 1,
+            logs: 1,
             sync: true,
             meta_cache: 512 << 20,
             segment_size: 256 << 20,
@@ -64,10 +68,14 @@ pub struct Store {
     ends: BTreeMap<u16, StreamEnd>,
     /// The first blob number each worker may use.
     first_blob: u64,
-    buckets: ArcSwap<Buckets>,
+    buckets: Arc<ArcSwap<Buckets>>,
     locks: Arc<KeyLocks>,
-    /// Which workers were handed out. Two writers would destroy a stream.
+    /// Which workers were handed out. Two of the same would use the same
+    /// numbers for blobs.
     taken: Vec<AtomicBool>,
+    trash: Trash,
+    /// Empty while the index is rebuilt. Must end before the lock does.
+    logs: Vec<Log>,
     /// Locked as long as the store is open.
     _lock: fs::File,
 }
@@ -155,7 +163,19 @@ impl Store {
     /// the index up to date with the log.
     pub fn open(options: Options) -> Result<Arc<Store>, Error> {
         let lock = lock_dir(&options.dir)?;
-        Self::open_locked(options, lock, "meta").map(Arc::new)
+        let mut store = Self::open_locked(options, lock, "meta")?;
+        for stream in 0..store.options.logs as u16 {
+            let config = LogConfig {
+                dir: store.options.dir.join("log"),
+                stream,
+                segment_size: store.options.segment_size,
+                sync: store.options.sync,
+            };
+            let end = store.ends.get(&stream).copied();
+            let log = Log::open(config, end, store.index.clone(), store.next_seq.clone())?;
+            store.logs.push(log);
+        }
+        Ok(Arc::new(store))
     }
 
     /// Makes the index anew from the log. Returns the number of buckets.
@@ -245,9 +265,13 @@ impl Store {
             };
             (name, Arc::new(bucket))
         });
+        let buckets = buckets.collect();
+        let index = Arc::new(index);
         Ok(Store {
-            buckets: ArcSwap::from_pointee(buckets.collect()),
-            index: Arc::new(index),
+            buckets: Arc::new(ArcSwap::from_pointee(buckets)),
+            trash: Trash::new(blob_dir, Arc::downgrade(&index))?,
+            logs: Vec::new(),
+            index,
             next_seq: Arc::new(AtomicU64::new(next_seq)),
             ends,
             first_blob,
@@ -263,6 +287,9 @@ impl Store {
     /// Writes the index out, so that the next start is quick. The workers must
     /// have stopped.
     pub fn close(&self) -> Result<(), Error> {
+        for log in &self.logs {
+            log.drain();
+        }
         self.index.flush()
     }
 
@@ -272,17 +299,9 @@ impl Store {
     pub fn worker(self: &Arc<Self>, index: usize) -> Rc<StoreWorker> {
         let taken = self.taken[index].swap(true, Ordering::Relaxed);
         assert!(!taken, "worker {index} was started twice");
-        let stream = index as u16;
-        let config = LogConfig {
-            dir: self.options.dir.join("log"),
-            stream,
-            segment_size: self.options.segment_size,
-            sync: self.options.sync,
-        };
-        let end = self.ends.get(&stream).copied();
         Rc::new(StoreWorker {
-            stream,
-            log: Log::open(config, end, self.index.clone(), self.next_seq.clone()),
+            number: index as u16,
+            log: index % self.logs.len(),
             next_blob: Cell::new(self.first_blob),
             published_dir: Cell::new(None),
             segments: RefCell::default(),
@@ -291,19 +310,26 @@ impl Store {
         })
     }
 
-    fn change_buckets(&self, change: impl Fn(&mut Buckets)) {
-        self.buckets.rcu(|old| {
-            let mut new = Buckets::clone(old);
-            change(&mut new);
-            new
-        });
+    #[cfg(test)]
+    pub fn log_writes(&self) -> u64 {
+        self.logs.iter().map(Log::writes).sum()
     }
+}
+
+fn change_buckets(all: &ArcSwap<Buckets>, change: impl Fn(&mut Buckets)) {
+    all.rcu(|old| {
+        let mut new = Buckets::clone(old);
+        change(&mut new);
+        new
+    });
 }
 
 pub struct StoreWorker {
     store: Arc<Store>,
-    stream: u16,
-    log: Log,
+    /// Sets the blobs of this worker apart from those of others.
+    number: u16,
+    /// Which of the logs this worker uses.
+    log: usize,
     blob_dir: PathBuf,
     next_blob: Cell<u64>,
     /// The blob directory that is known to be on disk.
@@ -362,7 +388,7 @@ fn full_or_io(e: io::Error) -> Error {
 
 /// A named blob that no object refers to yet.
 struct Published {
-    dir: PathBuf,
+    trash: Trash,
     id: u64,
     keep: bool,
 }
@@ -370,20 +396,41 @@ struct Published {
 impl Drop for Published {
     fn drop(&mut self) {
         if !self.keep {
-            let (dir, id) = (self.dir.clone(), self.id);
-            delete_later(move || Ok(blob::delete(&dir, id)?));
+            self.trash.delete(vec![self.id]);
         }
     }
 }
 
-/// Deletes files in the background. What fails is done at the next start.
-fn delete_later(f: impl FnOnce() -> Result<(), Error> + Send + 'static) {
-    spawn(async {
-        if let Err(e) = blocking(f).await {
-            eprintln!("afs: cannot delete a file: {e}");
+/// Deletes blobs in the background, one by one, so that they do not get in the
+/// way of everything else. What is not done in time is done at the next start.
+#[derive(Clone)]
+struct Trash(Sender<Vec<u64>>);
+
+impl Trash {
+    fn new(dir: PathBuf, index: Weak<Index>) -> io::Result<Trash> {
+        let (sender, receiver) = channel::<Vec<u64>>();
+        let run = move || {
+            for id in receiver.into_iter().flatten() {
+                let Some(index) = index.upgrade() else {
+                    return;
+                };
+                let deleted = blob::delete(&dir, id).map_err(Error::from);
+                if let Err(e) = deleted.and_then(|()| index.blob_deleted(id)) {
+                    eprintln!("afs: cannot delete a file: {e}");
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("trash".into())
+            .spawn(run)?;
+        Ok(Trash(sender))
+    }
+
+    fn delete(&self, blobs: Vec<u64>) {
+        if !blobs.is_empty() {
+            let _ = self.0.send(blobs);
         }
-    })
-    .detach();
+    }
 }
 
 /// An object found by `get`, ready to be read. It stays readable when it is
@@ -435,29 +482,29 @@ impl StoreWorker {
         if self.bucket(name).is_some() {
             return Err(Error::BucketExists);
         }
-        let id = Rc::new(Cell::new(0));
+        let id = Arc::new(AtomicU64::new(0));
         let op = |seq| {
-            id.set(seq);
+            id.store(seq, Ordering::Relaxed);
             Op::CreateBucket {
                 id: seq,
                 name: name.to_owned(),
                 created_ms,
             }
         };
-        let (store, name, id) = (self.store.clone(), name.to_owned(), id.clone());
+        let (buckets, name, id) = (self.store.buckets.clone(), name.to_owned(), id.clone());
         let after = move || {
             let bucket = Arc::new(Bucket {
-                id: id.get(),
+                id: id.load(Ordering::Relaxed),
                 name,
                 created_ms,
                 writers: AtomicI64::new(0),
             });
-            store.change_buckets(|all| {
+            change_buckets(&buckets, |all| {
                 all.insert(bucket.name.clone(), bucket.clone());
             });
             drop(guard);
         };
-        self.log.append(op, &[], None, after).wait().await;
+        self.log().append(op, &[], None, after).wait().await;
         Ok(())
     }
 
@@ -492,14 +539,14 @@ impl StoreWorker {
         let op = |_| Op::DeleteBucket {
             name: name.to_owned(),
         };
-        let store = self.store.clone();
+        let buckets = self.store.buckets.clone();
         let after = move || {
-            store.change_buckets(|all| {
+            change_buckets(&buckets, |all| {
                 all.remove(&bucket.name);
             });
             drop(guard);
         };
-        self.log.append(op, &[], None, after).wait().await;
+        self.log().append(op, &[], None, after).wait().await;
         Ok(())
     }
 
@@ -521,7 +568,7 @@ impl StoreWorker {
     pub async fn upload(&self, size: u64) -> Result<Upload, Error> {
         let options = &self.store.options;
         let fs = rustix::fs::statvfs(&self.blob_dir).map_err(io::Error::from)?;
-        let reserve = options.workers as u64 * u64::from(options.segment_size) + RESERVE;
+        let reserve = 2 * options.logs as u64 * u64::from(options.segment_size) + RESERVE;
         // A tiny disk still has to be of some use.
         let reserve = reserve.min(fs.f_blocks * fs.f_frsize / 10);
         if fs.f_bavail * fs.f_frsize < size.saturating_add(reserve) {
@@ -530,7 +577,7 @@ impl StoreWorker {
         let content = if size <= INLINE_MAX.min(u64::from(options.segment_size) / 4) {
             Incoming::Inline(Vec::with_capacity(size as usize))
         } else {
-            let file = blob::create(&self.blob_dir, self.stream, size).await;
+            let file = blob::create(&self.blob_dir, self.number, size).await;
             Incoming::Blob(file.map_err(full_or_io)?)
         };
         Ok(Upload {
@@ -542,9 +589,9 @@ impl StoreWorker {
 
     async fn publish(&self, file: &File) -> Result<Published, Error> {
         let number = self.next_blob.replace(self.next_blob.get() + 1);
-        let id = blob::id(self.stream, number);
+        let id = blob::id(self.number, number);
         let published = Published {
-            dir: self.blob_dir.clone(),
+            trash: self.store.trash.clone(),
             id,
             keep: false,
         };
@@ -607,7 +654,7 @@ impl StoreWorker {
             clean_up();
             drop((writing, guard));
         };
-        let commit = self.log.append(op, &inline, old.as_ref(), after);
+        let commit = self.log().append(op, &inline, old.as_ref(), after);
         commit.wait().await;
         Ok(meta)
     }
@@ -638,26 +685,20 @@ impl StoreWorker {
             clean_up();
             drop((writing, guard));
         };
-        let commit = self.log.append(op, &[], old.as_ref(), after);
+        let commit = self.log().append(op, &[], old.as_ref(), after);
         commit.wait().await;
         Ok(true)
     }
 
     /// Deletes the files of a replaced object, once called.
-    fn delete_blobs_of(&self, old: Option<&ObjectMeta>) -> impl FnOnce() + 'static {
+    fn delete_blobs_of(&self, old: Option<&ObjectMeta>) -> impl FnOnce() + Send + 'static {
         let ids: Vec<u64> = old.iter().flat_map(|o| &o.blobs).map(|b| b.id).collect();
-        let (dir, index) = (self.blob_dir.clone(), self.store.index.clone());
-        move || {
-            if !ids.is_empty() {
-                delete_later(move || {
-                    for id in ids {
-                        blob::delete(&dir, id)?;
-                        index.blob_deleted(id)?;
-                    }
-                    Ok(())
-                });
-            }
-        }
+        let trash = self.store.trash.clone();
+        move || trash.delete(ids)
+    }
+
+    fn log(&self) -> &Log {
+        &self.store.logs[self.log]
     }
 
     async fn lookup(&self, object_key: &[u8]) -> Result<Option<Entry>, Error> {

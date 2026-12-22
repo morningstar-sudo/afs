@@ -566,3 +566,56 @@ fn blob_id_used_again_is_not_deleted() {
         assert_eq!(index.dead_blobs().unwrap(), dead);
     }
 }
+
+#[test]
+fn workers_share_the_syncs_of_one_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Options {
+        workers: 4,
+        logs: 1,
+        ..options(dir.path())
+    })
+    .unwrap();
+    on_four_workers(&store, async |w, i| {
+        if i == 0 {
+            w.create_bucket("b", 1).await.unwrap();
+        }
+        while w.bucket("b").is_none() {
+            afs_io::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for n in 0..64 {
+            put(&w, "b", format!("{i}-{n}").as_bytes(), &content(5000, n)).await;
+        }
+    });
+    // One after the other these would be 257.
+    assert!(store.log_writes() <= 200, "{} writes", store.log_writes());
+}
+
+#[test]
+fn number_of_logs_may_change() {
+    let dir = tempfile::tempdir().unwrap();
+    for (round, logs) in [3, 1, 2].into_iter().enumerate() {
+        let store = Store::open(Options {
+            workers: 4,
+            logs,
+            ..options(dir.path())
+        })
+        .unwrap();
+        on_four_workers(&store, async |w, i| {
+            if round == 0 && i == 0 {
+                w.create_bucket("b", 1).await.unwrap();
+            }
+            while w.bucket("b").is_none() {
+                afs_io::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            for n in 0..20 {
+                put(&w, "b", &[i as u8, n], &content(9000, n ^ round as u8)).await;
+            }
+        });
+    }
+    with_store(dir.path(), async |w| {
+        for (i, n) in (0..4).flat_map(|i| (0..20).map(move |n| (i, n))) {
+            assert_eq!(get(&w, "b", &[i, n]).await, Some(content(9000, n ^ 2)));
+        }
+    });
+}

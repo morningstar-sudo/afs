@@ -1,22 +1,30 @@
-//! The writing side of one worker's log.
+//! The writing side of a log.
+//!
+//! Workers put records into the group that is being collected. A thread of the
+//! log writes whole groups, so all that arrives while one sync is under way
+//! shares the next. A second thread gets new segments ready in advance.
 
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use afs_io::{AsyncWriteAtExt, BufResult, File, OpenOptions, spawn};
 use event_listener::Event;
 use rocksdb::WriteBatch;
 
-use crate::blocking;
+use crate::Error;
 use crate::index::{self, Index};
 use crate::record::{Location, ObjectMeta, Op, encode};
 use crate::recover::{Applied, Position, StreamEnd};
 use crate::segment::{self, DATA_START};
 
+#[derive(Clone)]
 pub(crate) struct LogConfig {
     pub dir: PathBuf,
     pub stream: u16,
@@ -24,27 +32,37 @@ pub(crate) struct LogConfig {
     pub sync: bool,
 }
 
-/// Appends records and keeps the index in step with them. Everything that is
-/// appended while a write is on its way to the disk goes out together in the
-/// next one, so many commits share a single sync.
-pub(crate) struct Log(Rc<Inner>);
+/// Appends records and keeps the index in step with them. Dropping it waits
+/// until all records are written.
+pub(crate) struct Log {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
 
-struct Inner {
+struct Shared {
     config: LogConfig,
     index: Arc<Index>,
     next_seq: Arc<AtomicU64>,
-    state: RefCell<State>,
-    /// The segment that was there before. All others are made by us.
-    found: Option<u32>,
-    work: Event,
-    writes: Cell<u64>,
+    state: Mutex<State>,
+    /// There is a group to write, or the log is closed.
+    work: Condvar,
+    /// The writer has nothing left to do.
+    idle: Condvar,
+    /// The writer waits for a segment, which thus must do as it is.
+    hurry: AtomicBool,
+    writes: AtomicU64,
 }
 
 struct State {
     queue: VecDeque<Group>,
+    writing: bool,
+    closed: bool,
     /// Where the next record goes.
     next: Position,
     generation: u32,
+    /// The generation of the next segment, if it was ordered already.
+    ordered: Option<u32>,
+    orders: Sender<(u32, u32)>,
 }
 
 /// Records written and synced together, all in one segment.
@@ -56,23 +74,27 @@ struct Group {
     last_seq: u64,
     /// The space that the last record takes.
     last_len: u32,
-    after: Vec<Box<dyn FnOnce()>>,
-    done: Rc<Done>,
+    after: Vec<Box<dyn FnOnce() + Send>>,
+    done: Arc<Done>,
 }
 
 #[derive(Default)]
 struct Done {
-    set: Cell<bool>,
+    set: AtomicBool,
     event: Event,
 }
 
 /// Resolves once a record is on disk and in the index.
-pub(crate) struct Commit(Rc<Done>);
+pub(crate) struct Commit(Arc<Done>);
 
 impl Commit {
     pub async fn wait(self) {
-        while !self.0.set.get() {
-            self.0.event.listen().await;
+        while !self.0.set.load(Ordering::Acquire) {
+            let listener = self.0.event.listen();
+            if self.0.set.load(Ordering::Acquire) {
+                break;
+            }
+            listener.await;
         }
     }
 }
@@ -84,29 +106,64 @@ impl Log {
         end: Option<StreamEnd>,
         index: Arc<Index>,
         next_seq: Arc<AtomicU64>,
-    ) -> Log {
-        let next = end.map_or(
-            Position {
-                segment: 0,
-                offset: DATA_START,
-            },
-            |e| e.position,
-        );
-        let inner = Rc::new(Inner {
-            config,
+    ) -> io::Result<Log> {
+        let (orders, ordered) = channel();
+        let (ready, spares) = channel();
+        let mut file = None;
+        let (next, generation) = match end {
+            Some(end) => {
+                let path = segment::path(&config.dir, config.stream, end.position.segment);
+                file = Some(File::options().write(true).open(path)?);
+                (end.position, end.generation)
+            }
+            None => {
+                let first = Position {
+                    segment: 0,
+                    offset: DATA_START,
+                };
+                let generation = segment::new_generation();
+                let _ = orders.send((first.segment, generation));
+                (first, generation)
+            }
+        };
+        let writer = Writer {
+            segment: next.segment,
+            file,
+            spares,
+        };
+        let shared = Arc::new(Shared {
             index,
             next_seq,
-            state: RefCell::new(State {
+            state: Mutex::new(State {
                 queue: VecDeque::new(),
+                writing: false,
+                closed: false,
                 next,
-                generation: end.map_or_else(segment::new_generation, |e| e.generation),
+                generation,
+                ordered: None,
+                orders,
             }),
-            found: end.map(|e| e.position.segment),
-            work: Event::new(),
-            writes: Cell::new(0),
+            work: Condvar::new(),
+            idle: Condvar::new(),
+            hurry: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
+            config,
         });
-        spawn(inner.clone().write_groups()).detach();
-        Log(inner)
+        let start = |name: &str, f: Box<dyn FnOnce(Arc<Shared>) + Send>| {
+            let shared = shared.clone();
+            let name = format!("{name}-{}", shared.config.stream);
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(move || f(shared))
+        };
+        let threads = vec![
+            start("log", Box::new(move |shared| writer.run(&shared)))?,
+            start(
+                "spare",
+                Box::new(move |shared| shared.prepare_segments(&ordered, &ready)),
+            )?,
+        ];
+        Ok(Log { shared, threads })
     }
 
     /// Queues a record. `op` receives its number. `old` is the object that it
@@ -117,11 +174,12 @@ impl Log {
         op: impl FnOnce(u64) -> Op,
         inline: &[u8],
         old: Option<&ObjectMeta>,
-        after: impl FnOnce() + 'static,
+        after: impl FnOnce() + Send + 'static,
     ) -> Commit {
-        let mut state = self.0.state.borrow_mut();
+        let config = &self.shared.config;
+        let mut state = self.shared.state();
         let state = &mut *state;
-        let seq = self.0.next_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed);
         let op = op(seq);
         if state.queue.is_empty() {
             state
@@ -137,27 +195,24 @@ impl Log {
                 &mut group.bytes,
                 group.generation,
                 seq,
-                if self.0.config.sync {
-                    group.start.offset
-                } else {
-                    0
-                },
+                if config.sync { group.start.offset } else { 0 },
                 &op,
                 inline,
             );
             let end = group.start.offset as usize + group.bytes.len();
-            if end <= self.0.config.segment_size as usize {
+            if end <= config.segment_size as usize {
                 break;
             }
             group.bytes.truncate(before);
+            if group.bytes.is_empty() {
+                state.queue.pop_back();
+            }
+            state.generation = state.order_next();
+            state.ordered = None;
             state.next = Position {
                 segment: state.next.segment + 1,
                 offset: DATA_START,
             };
-            state.generation = segment::new_generation();
-            if group.bytes.is_empty() {
-                state.queue.pop_back();
-            }
             state
                 .queue
                 .push_back(Group::new(state.next, state.generation));
@@ -165,7 +220,7 @@ impl Log {
         let group = state.queue.back_mut().expect("a group was added");
         assert!(!group.bytes.is_empty(), "a record is larger than a segment");
         let location = Location {
-            stream: self.0.config.stream,
+            stream: config.stream,
             segment: state.next.segment,
             offset: state.next.offset + data_at,
         };
@@ -174,14 +229,56 @@ impl Log {
         group.last_seq = seq;
         let end = group.start.offset + group.bytes.len() as u32;
         group.last_len = end - state.next.offset;
+        let commit = Commit(group.done.clone());
         state.next.offset = end;
-        self.0.work.notify(1);
-        Commit(group.done.clone())
+        // Early enough, but not before it is likely to be needed.
+        if end > config.segment_size / 2 {
+            state.order_next();
+        }
+        if !state.writing {
+            self.shared.work.notify_one();
+        }
+        commit
+    }
+
+    /// Waits until all that was appended is in the index.
+    pub fn drain(&self) {
+        let mut state = self.shared.state();
+        while state.writing || !state.queue.is_empty() {
+            let woken = self.shared.idle.wait(state);
+            state = woken.unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     #[cfg(test)]
-    fn writes(&self) -> u64 {
-        self.0.writes.get()
+    pub fn writes(&self) -> u64 {
+        self.shared.writes.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Log {
+    fn drop(&mut self) {
+        let mut state = self.shared.state();
+        state.closed = true;
+        // The thread that prepares segments stops when nobody can order any.
+        state.orders = channel().0;
+        drop(state);
+        self.shared.hurry.store(true, Ordering::Relaxed);
+        self.shared.work.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl State {
+    /// Has the next segment made, unless that was done. Returns its generation.
+    fn order_next(&mut self) -> u32 {
+        *self.ordered.get_or_insert_with(|| {
+            let generation = segment::new_generation();
+            let _ = self.orders.send((self.next.segment + 1, generation));
+            generation
+        })
     }
 }
 
@@ -195,21 +292,76 @@ impl Group {
             last_seq: 0,
             last_len: 0,
             after: Vec::new(),
-            done: Rc::default(),
+            done: Arc::default(),
         }
     }
 }
 
-impl Inner {
-    async fn write_groups(self: Rc<Self>) {
-        let mut open: Option<(u32, File)> = None;
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next group, or `None` once the log is closed and all is written.
+    fn next_group(&self) -> Option<Group> {
+        let mut state = self.state();
         loop {
-            let group = self.state.borrow_mut().queue.pop_front();
-            let Some(group) = group else {
-                self.work.listen().await;
-                continue;
+            state.writing = false;
+            if let Some(group) = state.queue.pop_front() {
+                state.writing = true;
+                return Some(group);
+            }
+            self.idle.notify_all();
+            if state.closed {
+                return None;
+            }
+            let woken = self.work.wait(state);
+            state = woken.unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn prepare_segments(&self, orders: &Receiver<(u32, u32)>, ready: &Sender<File>) {
+        let LogConfig {
+            dir,
+            stream,
+            segment_size,
+            ..
+        } = &self.config;
+        for (number, generation) in orders {
+            let mut failed = 0;
+            let file = loop {
+                match segment::prepare(dir, *stream, number, generation, *segment_size, &self.hurry)
+                {
+                    Ok(file) => break file,
+                    // Most likely the disk is full, which may pass. Writes wait
+                    // for it, and nothing is lost.
+                    Err(e) => {
+                        if failed % 600 == 0 {
+                            eprintln!("afs: cannot make a log segment, trying again: {e}");
+                        }
+                        failed += 1;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
             };
-            if let Err(e) = self.write(group, &mut open).await {
+            if ready.send(file).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+struct Writer {
+    segment: u32,
+    /// The current segment. The first one of a stream may not be there yet.
+    file: Option<File>,
+    spares: Receiver<File>,
+}
+
+impl Writer {
+    fn run(mut self, shared: &Shared) {
+        while let Some(group) = shared.next_group() {
+            if let Err(e) = self.write(shared, group) {
                 // After a failed sync the kernel may have dropped the data and
                 // the next sync would succeed. Nothing can be trusted then.
                 eprintln!("afs: cannot write the log, stopping: {e}");
@@ -218,75 +370,48 @@ impl Inner {
         }
     }
 
-    async fn write(
-        &self,
-        group: Group,
-        open: &mut Option<(u32, File)>,
-    ) -> Result<(), crate::Error> {
-        let Group {
-            start,
-            generation,
-            bytes,
-            mut batch,
-            last_seq,
-            last_len,
-            after,
-            done,
-        } = group;
+    fn write(&mut self, shared: &Shared, mut group: Group) -> Result<(), Error> {
+        let config = &shared.config;
         let end = Position {
-            segment: start.segment,
-            offset: start.offset + bytes.len() as u32,
+            segment: group.start.segment,
+            offset: group.start.offset + group.bytes.len() as u32,
         };
-        let len = bytes.len() as u64;
-        let file = match open {
-            Some((n, file)) if *n == start.segment => file,
-            _ => {
-                // Recovery relies on all segments but the last being whole,
-                // so this one is needed even without `sync`.
-                if let Some((_, full)) = open {
-                    full.sync_data().await?;
-                }
-                let file = self.open_segment(start.segment, generation).await?;
-                &mut open.insert((start.segment, file)).1
+        if self.segment != group.start.segment || self.file.is_none() {
+            // Recovery relies on all segments but the last being whole, so
+            // this sync is needed even without `sync`.
+            if let Some(full) = &self.file {
+                full.sync_data()?;
             }
-        };
-        let BufResult(written, _) = file.write_all_at(bytes, start.offset.into()).await;
-        written?;
-        if self.config.sync {
-            file.sync_data().await?;
+            shared.hurry.store(true, Ordering::Relaxed);
+            let spare = self.spares.recv().map_err(|_| {
+                Error::Io(io::Error::other("the thread that makes segments is gone"))
+            })?;
+            shared.hurry.store(false, Ordering::Relaxed);
+            segment::name(&config.dir, config.stream, group.start.segment)?;
+            self.file = Some(spare);
+            self.segment = group.start.segment;
         }
-        self.writes.set(self.writes.get() + 1);
+        let file = self.file.as_ref().expect("opened above");
+        file.write_all_at(&group.bytes, group.start.offset.into())?;
+        if config.sync {
+            file.sync_data()?;
+        }
+        shared.writes.fetch_add(1, Ordering::Relaxed);
 
         let last = Applied {
             end,
-            seq: last_seq,
-            len: last_len,
+            seq: group.last_seq,
+            len: group.last_len,
         };
-        index::set_position(&mut batch, self.config.stream, last);
-        self.index.write(batch)?;
-        self.index.checkpoint_after(len)?;
-        for f in after {
+        index::set_position(&mut group.batch, config.stream, last);
+        shared.index.write(group.batch)?;
+        shared.index.checkpoint_after(group.bytes.len() as u64)?;
+        for f in group.after {
             f();
         }
-        done.set.set(true);
-        done.event.notify(usize::MAX);
+        group.done.set.store(true, Ordering::Release);
+        group.done.event.notify(usize::MAX);
         Ok(())
-    }
-
-    async fn open_segment(&self, number: u32, generation: u32) -> std::io::Result<File> {
-        let LogConfig {
-            dir,
-            stream,
-            segment_size,
-            ..
-        } = &self.config;
-        let path = segment::path(dir, *stream, number);
-        if self.found != Some(number) {
-            // Fails if there is one: nothing may ever be written over.
-            let (dir, stream, size) = (dir.clone(), *stream, *segment_size);
-            blocking(move || segment::create(&dir, stream, number, generation, size)).await?;
-        }
-        OpenOptions::new().write(true).open(path).await
     }
 }
 
@@ -308,29 +433,30 @@ mod tests {
         };
         std::fs::create_dir_all(&config.dir).unwrap();
         let index = Arc::new(Index::open(&dir.join("meta"), 1 << 20).unwrap());
-        Log::open(config, end, index, Arc::new(AtomicU64::new(1)))
+        Log::open(config, end, index, Arc::new(AtomicU64::new(1))).unwrap()
+    }
+
+    fn append(log: &Log) -> Commit {
+        let data = [b'x'; 1000];
+        log.append(|n| put(&n.to_le_bytes(), 1000), &data, None, || {})
     }
 
     #[test]
     fn commits_share_syncs_and_survive() {
         let dir = tempfile::tempdir().unwrap();
-        let log = afs_io::block_on(async {
-            let log = log(dir.path(), None);
-            for _ in 0..4 {
-                let commits: Vec<_> = (0..64)
-                    .map(|_| {
-                        let data = [b'x'; 1000];
-                        log.append(|n| put(&n.to_le_bytes(), 1000), &data, None, || {})
-                    })
-                    .collect();
+        let log = log(dir.path(), None);
+        for _ in 0..4 {
+            let commits: Vec<_> = (0..64).map(|_| append(&log)).collect();
+            afs_io::block_on(async {
                 for c in commits {
                     c.wait().await;
                 }
-            }
-            log
-        });
+            });
+        }
         // 256 records of about 1.1 KB fill 64 KiB segments about 4 times.
         assert!(log.writes() <= 16, "{} writes", log.writes());
+        let index = log.shared.index.clone();
+        drop(log);
         let mut seen = vec![];
         let ends = replay(&dir.path().join("log"), &BTreeMap::new(), SIZE, |r| {
             seen.push(r.seq);
@@ -339,6 +465,24 @@ mod tests {
         .unwrap();
         assert!(seen.iter().copied().eq(1..=256));
         assert!(ends[&2].position.segment >= 4);
-        assert_eq!(log.0.index.positions().unwrap()[&2].end, ends[&2].position);
+        assert_eq!(index.positions().unwrap()[&2].end, ends[&2].position);
+        let mut names = std::fs::read_dir(dir.path().join("log")).unwrap();
+        assert!(names.all(|n| n.unwrap().path().extension().unwrap() == "seg"));
+    }
+
+    #[test]
+    fn closing_writes_what_nobody_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log(dir.path(), None);
+        for _ in 0..200 {
+            append(&log);
+        }
+        log.drain();
+        let seq = |log: &Log| log.shared.index.positions().unwrap()[&2].seq;
+        assert_eq!(seq(&log), 200);
+        append(&log);
+        let index = log.shared.index.clone();
+        drop(log);
+        assert_eq!(index.positions().unwrap()[&2].seq, 201);
     }
 }
