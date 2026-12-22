@@ -5,7 +5,8 @@ mod canonical;
 mod date;
 
 use std::borrow::Cow;
-use std::sync::{PoisonError, RwLock};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use afs_hash::{ct_eq, unhex};
 use afs_http::{Head, percent_decode, query_pairs};
@@ -61,8 +62,22 @@ pub struct Verifier {
     access_key: String,
     secret_key: String,
     region: String,
-    /// Signing key of the newest date seen. It changes once a day.
-    key_cache: RwLock<(String, [u8; 32])>,
+    /// Tells this verifier's cached keys from those of another one.
+    id: u64,
+}
+
+/// The signing key of the newest day seen. It changes once a day.
+#[derive(Default)]
+struct CachedKey {
+    verifier: u64,
+    day: String,
+    key: [u8; 32],
+}
+
+thread_local! {
+    /// One per thread: a shared cache would make every request on every core
+    /// write to the same lock.
+    static KEY_CACHE: RefCell<CachedKey> = RefCell::default();
 }
 
 /// The parts of a signature, wherever the client put them.
@@ -76,11 +91,12 @@ struct Claim<'a> {
 
 impl Verifier {
     pub fn new(access_key: String, secret_key: String, region: String) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Verifier {
             access_key,
             secret_key,
             region,
-            key_cache: RwLock::default(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -200,25 +216,22 @@ impl Verifier {
     }
 
     fn signing_key(&self, day: &str) -> [u8; 32] {
-        {
-            let cache = self
-                .key_cache
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            if cache.0 == day {
-                return cache.1;
+        KEY_CACHE.with_borrow_mut(|cache| {
+            let ours = cache.verifier == self.id;
+            if ours && cache.day == day {
+                return cache.key;
             }
-        }
-        let key = canonical::signing_key(&self.secret_key, day, &self.region);
-        let mut cache = self
-            .key_cache
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Old presigned URLs must not push out the key of the current day.
-        if *day > *cache.0 {
-            *cache = (day.to_owned(), key);
-        }
-        key
+            let key = canonical::signing_key(&self.secret_key, day, &self.region);
+            // Old presigned URLs must not push out the key of the current day.
+            if !ours || *day > *cache.day {
+                *cache = CachedKey {
+                    verifier: self.id,
+                    day: day.to_owned(),
+                    key,
+                };
+            }
+            key
+        })
     }
 }
 

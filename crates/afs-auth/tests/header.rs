@@ -154,3 +154,20 @@ fn recognises_every_payload_kind() {
         assert_eq!(got, AuthError::Mismatch, "{p}");
     }
 }
+
+#[test]
+fn verifiers_do_not_share_keys() {
+    // Both run on this thread, on the same day, with different secrets.
+    let other = Verifier::new(
+        "AKIAIOSFODNN7EXAMPLE".into(),
+        "another secret".into(),
+        "us-east-1".into(),
+    );
+    let good = verifier();
+    let raw = req("/", LOCAL, SH, "", BUCKETS);
+    let head = afs_http::parse_head(&raw).unwrap().unwrap().0;
+    for _ in 0..2 {
+        assert!(good.verify(&head, NOW).is_ok());
+        assert_eq!(other.verify(&head, NOW).unwrap_err(), AuthError::Mismatch);
+    }
+}
