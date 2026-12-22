@@ -566,3 +566,16 @@ def test_signature_with_odd_keys(s3, key):
 - `aws --endpoint-url http://127.0.0.1:9000 s3 ls` trả về rỗng, thoát mã 0; sai secret thì báo `SignatureDoesNotMatch`.
 - Mọi test pass trên cả hai backend, ở WSL và GitHub Actions.
 - `grep -rln "unsafe " crates --include=*.rs` chỉ ra file trong `afs-hash` và `afs-io`.
+
+## Việc chuyển sang plan 2
+
+Review cuối tìm ra các điểm sau. Chưa sửa ở plan 1:
+
+1. Kiểm tra chữ ký trước khi đọc body. Hiện mỗi kết nối ẩn danh có thể giữ tới 64 KiB trong tối đa 60 giây.
+2. Báo lỗi khi đã có một AFS khác dùng cùng cổng. `SO_REUSEPORT` đang cho cả hai cùng chạy và chia nhau request.
+3. Chỉ phân tích mỗi request head một lần (hiện ít nhất ba lần, tốn khoảng 0,6 µs mỗi request).
+4. Không phân tích lại từ đầu mỗi khi nhận thêm byte của một head chưa đủ.
+5. Ghi log có giới hạn tần suất khi `accept` lỗi, ví dụ khi hết file descriptor.
+6. Thoát tiến trình khi một worker chết bất ngờ.
+7. Tách bucket và key trên path thô rồi mới giải mã, vì `/b%2Fk` và `/b/k` có cùng chữ ký.
+8. Vòng lặp đọc body phải nhường lượt cho kết nối khác, như `Session::take_turn`.
