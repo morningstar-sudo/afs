@@ -1,212 +1,308 @@
+//! What the server says, as opposed to how connections behave.
+
+mod common;
+
 use std::collections::HashSet;
+use std::io::Write;
 
-use afs_auth::Verifier;
-use afs_hash::{hex, hmac_sha256, sha256};
-use afs_http::{parse_head, percent_decode, uri_encode};
-use afs_s3::{Response, Service};
+use afs_s3::Limits;
+use common::*;
 
-const NOW: i64 = 1369353600; // 20130524T000000Z
-const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
-
-fn service() -> Service {
-    Service::new(Verifier::new(
-        "AKIAIOSFODNN7EXAMPLE".into(),
-        SECRET.into(),
-        "us-east-1".into(),
-    ))
-}
-
-fn text(b: &[u8]) -> String {
-    String::from_utf8(b.to_vec()).unwrap()
-}
-
-/// Signs a request without a query string.
-fn signed(method: &str, path: &str, body: &[u8]) -> String {
-    let digest = text(&hex(&sha256(body)));
-    let mut canonical_path = String::new();
-    uri_encode(&percent_decode(path).unwrap(), true, &mut canonical_path);
-    let names = "host;x-amz-content-sha256;x-amz-date";
-    let request = format!(
-        "{method}\n{canonical_path}\n\nhost:h\nx-amz-content-sha256:{digest}\n\
-         x-amz-date:20130524T000000Z\n\n{names}\n{digest}"
-    );
-    let scope = "20130524/us-east-1/s3/aws4_request";
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n20130524T000000Z\n{scope}\n{}",
-        text(&hex(&sha256(request.as_bytes())))
-    );
-    let mut key = format!("AWS4{SECRET}").into_bytes();
-    for part in scope.split('/') {
-        key = hmac_sha256(&key, part.as_bytes()).to_vec();
-    }
-    let signature = text(&hex(&hmac_sha256(&key, to_sign.as_bytes())));
-    format!(
-        "{method} {path} HTTP/1.1\r\nHost: h\r\nx-amz-content-sha256: {digest}\r\n\
-         x-amz-date: 20130524T000000Z\r\nAuthorization: AWS4-HMAC-SHA256 \
-         Credential=AKIAIOSFODNN7EXAMPLE/{scope},SignedHeaders={names},Signature={signature}\r\n\r\n"
-    )
-}
-
-fn handle(raw: &str, body: &[u8], now: i64) -> Response {
-    service().handle(&parse_head(raw.as_bytes()).unwrap().unwrap().0, body, now)
-}
-
-fn header<'a>(r: &'a Response, name: &str) -> &'a str {
-    let found = r.headers.iter().find(|(n, _)| *n == name);
-    &found.unwrap_or_else(|| panic!("no {name}")).1
-}
-
-#[track_caller]
-fn assert_error(r: &Response, status: u16, code: &str) {
-    let body = text(&r.body);
-    assert_eq!(r.status, status, "{body}");
-    assert!(body.contains(&format!("<Code>{code}</Code>")), "{body}");
-    assert!(body.contains(header(r, "x-amz-request-id")), "{body}");
+fn with_client(test: impl Fn(&mut std::net::TcpStream)) {
+    on_both(10, Limits::default(), |r| test(&mut connect(r)));
 }
 
 #[test]
-fn list_buckets_empty() {
-    let r = handle(&signed("GET", "/", b""), b"", NOW);
-    assert_eq!(r.status, 200);
-    assert_eq!(header(&r, "content-type"), "application/xml");
-    assert_eq!(header(&r, "server"), "AFS");
-    assert_eq!(header(&r, "date"), "Fri, 24 May 2013 00:00:00 GMT");
-    assert_eq!(
-        text(&r.body),
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-         <Owner><ID>afs</ID><DisplayName>afs</DisplayName></Owner><Buckets></Buckets>\
-         </ListAllMyBucketsResult>"
-    );
-}
-
-#[test]
-fn anonymous_denied() {
-    let r = handle("GET / HTTP/1.1\r\nHost: h\r\n\r\n", b"", NOW);
-    assert_error(&r, 403, "AccessDenied");
+fn list_buckets() {
+    with_client(|c| {
+        let r = call(c, "GET", "/", &[], b"");
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("application/xml"));
+        assert_eq!(r.header("server"), Some("AFS"));
+        assert!(r.header("date").unwrap().ends_with(" GMT"));
+        assert_eq!(
+            r.text(),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <ListAllMyBucketsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Owner><ID>afs</ID><DisplayName>afs</DisplayName></Owner><Buckets></Buckets>\
+             </ListAllMyBucketsResult>"
+        );
+        call(c, "PUT", "/", &[], b"").assert_error(405, "MethodNotAllowed");
+        assert_eq!(call(c, "PUT", "/abc", &[], b"").status, 200);
+        let r = call(c, "GET", "/", &[], b"");
+        assert!(r.text().contains("<Name>abc</Name><CreationDate>20"));
+    });
 }
 
 #[test]
 fn auth_error_codes() {
-    let good = signed("GET", "/", b"");
-    let presigned = |date: &str, expires: &str| {
+    let now = unix_now();
+    let good = sign("GET", "/", "", &hash(b""), &[], now).head;
+    let presigned = |at: i64, expires: &str| {
+        let date = amz_date(at);
         format!(
-            "GET /?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2F\
+            "GET /?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=key%2F{}%2F\
              us-east-1%2Fs3%2Faws4_request&X-Amz-Date={date}&X-Amz-Expires={expires}\
              &X-Amz-SignedHeaders=host&X-Amz-Signature={} HTTP/1.1\r\nHost: h\r\n\r\n",
+            &date[..8],
             "0".repeat(64)
         )
     };
-    let date = "20130524T000000Z";
-    for (raw, now, status, code) in [
+    let skewed = sign("GET", "/", "", &hash(b""), &[], now - 1000).head;
+    let cases = [
         (
-            good.replace("AKIAIOS", "AKIANOT"),
-            NOW,
+            "GET / HTTP/1.1\r\nHost: h\r\n\r\n".into(),
+            403,
+            "AccessDenied",
+        ),
+        (
+            good.replace("Credential=key", "Credential=no"),
             403,
             "InvalidAccessKeyId",
         ),
         (
             good.replace("GET /", "GET /x"),
-            NOW,
             403,
             "SignatureDoesNotMatch",
         ),
-        (good.clone(), NOW + 901, 403, "RequestTimeTooSkewed"),
+        (skewed, 403, "RequestTimeTooSkewed"),
         (
-            good.replace("Host: h", "Host: h\r\nx-amz-acl: a"),
-            NOW,
+            good.replace("host: h", "host: h\r\nx-amz-acl: a"),
             403,
             "AccessDenied",
         ),
         (
             good.replace("Signature=", "Sig="),
-            NOW,
             400,
             "AuthorizationHeaderMalformed",
         ),
         (
             good.replace("AWS4-HMAC-SHA256 ", "AWS "),
-            NOW,
             400,
             "InvalidRequest",
         ),
         (
             good.replace("sha256: e3", "sha256: "),
-            NOW,
             400,
             "InvalidRequest",
         ),
         (
-            presigned(date, "0"),
-            NOW,
+            presigned(now, "0"),
             400,
             "AuthorizationQueryParametersError",
         ),
-        (presigned(date, "60"), NOW + 61, 403, "AccessDenied"),
-        (presigned(date, "60"), NOW, 403, "SignatureDoesNotMatch"),
-    ] {
-        assert_error(&handle(&raw, b"", now), status, code);
-    }
-}
-
-#[test]
-fn unknown_bucket() {
-    for (method, path) in [
-        ("GET", "/nope"),
-        ("HEAD", "/nope"),
-        ("DELETE", "/nope"),
-        ("GET", "/nope/a%20b/c"),
-    ] {
-        let r = handle(&signed(method, path, b""), b"", NOW);
-        assert_error(&r, 404, "NoSuchBucket");
-    }
-}
-
-#[test]
-fn unimplemented() {
-    let r = handle(&signed("PUT", "/b", b""), b"", NOW);
-    assert_error(&r, 501, "NotImplemented");
-    let r = handle(&signed("PUT", "/", b""), b"", NOW);
-    assert_error(&r, 405, "MethodNotAllowed");
-}
-
-#[test]
-fn body_hash_checked() {
-    let raw = signed("PUT", "/b", b"one");
-    assert_error(&handle(&raw, b"one", NOW), 501, "NotImplemented");
-    assert_error(&handle(&raw, b"two", NOW), 400, "XAmzContentSHA256Mismatch");
-}
-
-#[test]
-fn message_is_escaped() {
-    let r = handle("GET /<&> HTTP/1.1\r\nHost: h\r\n\r\n", b"", NOW);
-    let body = text(&r.body);
-    assert!(
-        body.contains("<Resource>/&lt;&amp;&gt;</Resource>"),
-        "{body}"
-    );
-}
-
-#[test]
-fn request_ids_are_unique_across_threads() {
-    let svc = service();
-    let ids: Vec<String> = std::thread::scope(|s| {
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                s.spawn(|| {
-                    let raw = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
-                    let head = parse_head(raw).unwrap().unwrap().0;
-                    (0..1000)
-                        .map(|_| header(&svc.handle(&head, b"", NOW), "x-amz-request-id").into())
-                        .collect::<Vec<String>>()
-                })
-            })
-            .collect();
-        threads
-            .into_iter()
-            .flat_map(|t| t.join().unwrap())
-            .collect()
+        (presigned(now - 100, "60"), 403, "AccessDenied"),
+        (presigned(now, "60"), 403, "SignatureDoesNotMatch"),
+    ];
+    with_client(|c| {
+        for (raw, status, code) in &cases {
+            c.write_all(raw.as_bytes()).unwrap();
+            read_reply(c, true).assert_error(*status, code);
+        }
     });
-    assert!(ids.iter().all(|i| i.len() == 16));
-    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 4000);
+}
+
+#[test]
+fn missing_things() {
+    with_client(|c| {
+        for method in ["GET", "DELETE", "PUT"] {
+            let r = call(c, method, "/nope/a/b", &[], b"");
+            r.assert_error(404, "NoSuchBucket");
+        }
+        call(c, "GET", "/nope", &[], b"").assert_error(404, "NoSuchBucket");
+        assert_eq!(call(c, "HEAD", "/nope", &[], b"").status, 404);
+        call(c, "PUT", "/bkt", &[], b"");
+        call(c, "GET", "/bkt/k", &[], b"").assert_error(404, "NoSuchKey");
+        assert_eq!(call(c, "DELETE", "/bkt/k", &[], b"").status, 204);
+        let copy = [("x-amz-copy-source", "/bkt/x")];
+        call(c, "PUT", "/bkt/k", &copy, b"").assert_error(501, "NotImplemented");
+    });
+}
+
+#[test]
+fn resource_is_escaped() {
+    with_client(|c| {
+        c.write_all(b"GET /<&> HTTP/1.1\r\nHost: h\r\n\r\n")
+            .unwrap();
+        let r = read_reply(c, true);
+        assert!(r.text().contains("<Resource>/&lt;&amp;&gt;</Resource>"));
+    });
+}
+
+#[test]
+fn bucket_in_the_host_name() {
+    with_client(|c| {
+        call(c, "PUT", "/bkt", &[], b"");
+        let host = [("host", "bkt.s3.test:9000")];
+        assert_eq!(call(c, "PUT", "/a/b", &host, b"hi").status, 200);
+        assert_eq!(call(c, "GET", "/bkt/a/b", &[], b"").body, b"hi");
+    });
+}
+
+#[test]
+fn changed_content_is_refused_and_the_old_stays() {
+    with_client(|c| {
+        call(c, "PUT", "/bkt", &[], b"");
+        assert_eq!(call(c, "PUT", "/bkt/k", &[], b"old").status, 200);
+        let headers = [("content-length", "3")];
+        let signed = sign("PUT", "/bkt/k", "", &hash(b"one"), &headers, unix_now());
+        c.write_all(signed.head.as_bytes()).unwrap();
+        c.write_all(b"two").unwrap();
+        read_reply(c, true).assert_error(400, "XAmzContentSHA256Mismatch");
+        for (name, value) in [
+            ("content-md5", "AAAAAAAAAAAAAAAAAAAAAA=="),
+            ("x-amz-checksum-crc32", "AAAAAA=="),
+        ] {
+            let r = call(c, "PUT", "/bkt/k", &[(name, value)], b"new");
+            r.assert_error(400, "BadDigest");
+        }
+        for (name, value) in [("content-md5", "AAAA"), ("x-amz-checksum-crc32", "?")] {
+            let r = call(c, "PUT", "/bkt/k", &[(name, value)], b"new");
+            r.assert_error(400, "InvalidDigest");
+        }
+        assert_eq!(call(c, "GET", "/bkt/k", &[], b"").body, b"old");
+    });
+}
+
+/// Sends an `aws-chunked` body. `tamper` may change the bytes on the wire.
+fn put_streaming(
+    c: &mut std::net::TcpStream,
+    payload: &str,
+    data: &[u8],
+    http_chunked: bool,
+    tamper: impl Fn(&mut Vec<u8>),
+) -> Reply {
+    let is_signed = !payload.contains("UNSIGNED");
+    let has_trailer = payload.ends_with("-TRAILER");
+    let mut crc = afs_hash::Crc::new(afs_hash::CrcKind::Crc32c);
+    crc.update(data);
+    let crc = base64(&crc.finish());
+    // The size on the wire has to be known before signing it, and does not
+    // depend on the signatures.
+    let build = |s: &mut Signed| {
+        let mut body = Vec::new();
+        for piece in data.chunks(100_000).chain([&[][..]]) {
+            if is_signed {
+                body.extend(s.chunk(piece));
+            } else {
+                body.extend(format!("{:x}\r\n", piece.len()).bytes());
+                body.extend_from_slice(piece);
+                body.extend_from_slice(if piece.is_empty() { b"" } else { b"\r\n" });
+            }
+        }
+        if has_trailer && is_signed {
+            body.extend(s.trailer("x-amz-checksum-crc32c", &crc));
+        } else if has_trailer {
+            body.extend(format!("x-amz-checksum-crc32c:{crc}\r\n\r\n").bytes());
+        } else {
+            body.extend_from_slice(b"\r\n");
+        }
+        body
+    };
+    let len = build(&mut sign("PUT", "/", "", payload, &[], 0)).len();
+    let (len, decoded) = (len.to_string(), data.len().to_string());
+    let mut headers = vec![
+        ("content-encoding", "aws-chunked"),
+        ("x-amz-decoded-content-length", decoded.as_str()),
+        match http_chunked {
+            true => ("transfer-encoding", "chunked"),
+            false => ("content-length", len.as_str()),
+        },
+    ];
+    if has_trailer {
+        headers.push(("x-amz-trailer", "x-amz-checksum-crc32c"));
+    }
+    let mut signed = sign("PUT", "/bkt/s", "", payload, &headers, unix_now());
+    c.write_all(signed.head.as_bytes()).unwrap();
+    let mut body = build(&mut signed);
+    tamper(&mut body);
+    if http_chunked {
+        for piece in body.chunks(30_011) {
+            c.write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                .unwrap();
+            c.write_all(piece).unwrap();
+            c.write_all(b"\r\n").unwrap();
+        }
+        c.write_all(b"0\r\n\r\n").unwrap();
+    } else {
+        c.write_all(&body).unwrap();
+    }
+    read_reply(c, true)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+const STREAMING: [&str; 3] = [
+    "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+    "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+    "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+];
+
+#[test]
+fn streaming_uploads() {
+    let data: Vec<u8> = (0..350_000u32).map(|i| (i * 7 + i / 256) as u8).collect();
+    with_client(|c| {
+        call(c, "PUT", "/bkt", &[], b"");
+        for payload in STREAMING {
+            for http_chunked in [false, true] {
+                for size in [0, 1, 1000, data.len()] {
+                    let what = format!("{payload} {http_chunked} {size}");
+                    let r = put_streaming(c, payload, &data[..size], http_chunked, |_| {});
+                    assert_eq!(r.status, 200, "{what}: {}", r.text());
+                    let r = call(c, "GET", "/bkt/s", &[], b"");
+                    assert!(r.body == data[..size], "{what}");
+                    assert_eq!(r.header("content-encoding"), None);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn damaged_streaming_uploads_are_refused() {
+    on_both(100, Limits::default(), |r| {
+        call(&mut connect(r), "PUT", "/bkt", &[], b"");
+        for payload in STREAMING {
+            // In the data, and in the last signature or checksum.
+            for from_end in [false, true] {
+                let mut c = connect(r);
+                let reply = put_streaming(&mut c, payload, &[b'x'; 5000], false, |body| {
+                    let at = if from_end { body.len() - 8 } else { 1000 };
+                    body[at] = if body[at] == b'1' { b'2' } else { b'1' };
+                });
+                assert_eq!(reply.status / 100, 4, "{payload} {from_end}");
+                let r = call(&mut connect(r), "GET", "/bkt/s", &[], b"");
+                r.assert_error(404, "NoSuchKey");
+            }
+        }
+    });
+}
+
+#[test]
+fn request_ids_are_unique() {
+    on_both(20, Limits::default(), |r| {
+        let clients: Vec<_> = (0..4).map(|_| connect(r)).collect();
+        let ids: Vec<String> = std::thread::scope(|s| {
+            let threads: Vec<_> = clients
+                .into_iter()
+                .map(|mut c| {
+                    s.spawn(move || {
+                        let id = |_| {
+                            c.write_all(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n").unwrap();
+                            let reply = read_reply(&mut c, true);
+                            reply.header("x-amz-request-id").unwrap().to_owned()
+                        };
+                        (0..250).map(id).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let ids = threads.into_iter().flat_map(|t| t.join().unwrap());
+            ids.collect()
+        });
+        assert!(ids.iter().all(|i| i.len() == 16));
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 1000);
+    });
 }

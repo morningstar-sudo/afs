@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use afs_io::{AsyncReadAtExt, AsyncWriteAtExt, BufResult, File, sleep, spawn};
+use afs_io::{AsyncReadAtExt, AsyncWriteAtExt, BufResult, File, IntoInner, IoBuf, sleep, spawn};
 use arc_swap::ArcSwap;
 use rocksdb::WriteBatch;
 
@@ -370,16 +370,18 @@ pub struct Object {
 }
 
 impl Object {
-    /// Fills `buf` up to its capacity with the content from `at` on. The
-    /// caller asks for no more than there is.
-    pub async fn read(&self, at: u64, mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
-        buf.clear();
-        let Some(file) = self.file.as_ref().filter(|_| buf.capacity() > 0) else {
+    /// Appends `len` bytes of the content, from `at` on, to `buf`. The caller
+    /// asks for no more than there is.
+    pub async fn read(&self, at: u64, len: usize, mut buf: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let Some(file) = self.file.as_ref().filter(|_| len > 0) else {
             return Ok(buf);
         };
-        let BufResult(result, buf) = file.read_exact_at(buf, self.offset + at).await;
+        buf.reserve(len);
+        let begin = buf.len();
+        let part = buf.slice(begin..begin + len);
+        let BufResult(result, part) = file.read_exact_at(part, self.offset + at).await;
         result?;
-        Ok(buf)
+        Ok(part.into_inner())
     }
 
     /// The file with the content, and where it begins there.

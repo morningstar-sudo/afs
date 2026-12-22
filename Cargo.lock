@@ -9,6 +9,7 @@ dependencies = [
  "afs-auth",
  "afs-io",
  "afs-s3",
+ "afs-store",
  "signal-hook",
 ]
 
@@ -57,8 +58,13 @@ dependencies = [
  "afs-hash",
  "afs-http",
  "afs-io",
+ "afs-store",
+ "base64",
  "futures-lite",
+ "futures-util",
  "httpdate",
+ "quick-xml",
+ "tempfile",
 ]
 
 [[package]]
@@ -98,6 +104,12 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bindgen"
@@ -908,6 +920,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

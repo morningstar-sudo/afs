@@ -35,6 +35,22 @@ fn decode(input: &[u8], step: usize) -> Result<Decoded, ParseError> {
 }
 
 #[test]
+fn data_can_be_read_elsewhere() {
+    let mut d = ChunkDecoder::new();
+    assert_eq!(d.data_left(), 0);
+    assert_eq!(d.step(b"5\r\nhello\r\n").unwrap().0, 3);
+    assert_eq!(d.data_left(), 5);
+    d.skip_data(2);
+    assert_eq!(d.data_left(), 3);
+    d.skip_data(3);
+    let last = ChunkEvent::Chunk {
+        len: 0,
+        signature: None,
+    };
+    assert_eq!(d.step(b"\r\n0\r\n\r\n").unwrap(), (5, last));
+}
+
+#[test]
 fn plain_http_chunks() {
     let input = b"5\r\nhello\r\nA;ext=1\r\n0123456789\r\n0\r\n\r\nNEXT";
     for step in 1..=input.len() {

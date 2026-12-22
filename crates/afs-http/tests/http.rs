@@ -7,6 +7,15 @@ fn req(extra: &str) -> Vec<u8> {
 }
 
 #[test]
+fn no_length_without_a_body() {
+    for status in [204, 304] {
+        let mut out = Vec::new();
+        write_head(&mut out, status, &[], 0, true);
+        assert!(!String::from_utf8(out).unwrap().contains("content-length"));
+    }
+}
+
+#[test]
 fn parses_head() {
     let (h, n) = parse_head(OK).unwrap().unwrap();
     assert_eq!(

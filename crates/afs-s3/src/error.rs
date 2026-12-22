@@ -31,6 +31,35 @@ errors! {
     BAD_CONTENT_SHA256 = 400 "InvalidRequest" "x-amz-content-sha256 must be UNSIGNED-PAYLOAD, a STREAMING value, or a valid SHA-256 value.";
     CONTENT_SHA256_MISMATCH = 400 "XAmzContentSHA256Mismatch" "The provided 'x-amz-content-sha256' header does not match what was computed.";
     NO_SUCH_BUCKET = 404 "NoSuchBucket" "The specified bucket does not exist";
+    NO_SUCH_KEY = 404 "NoSuchKey" "The specified key does not exist.";
+    BUCKET_EXISTS = 409 "BucketAlreadyOwnedByYou" "Your previous request to create the named bucket succeeded and you already own it.";
+    BUCKET_NOT_EMPTY = 409 "BucketNotEmpty" "The bucket you tried to delete is not empty";
+    INVALID_BUCKET_NAME = 400 "InvalidBucketName" "The specified bucket is not valid.";
+    INVALID_URI = 400 "InvalidURI" "Couldn't parse the specified URI.";
+    INVALID_ARGUMENT = 400 "InvalidArgument" "Invalid Argument";
+    INVALID_TOKEN = 400 "InvalidArgument" "The continuation token provided is incorrect";
+    INVALID_RANGE = 416 "InvalidRange" "The requested range is not satisfiable";
+    INVALID_DIGEST = 400 "InvalidDigest" "The Content-MD5 or checksum value that you specified is not valid.";
+    INVALID_REQUEST_CHECKSUM = 400 "InvalidRequest" "Expecting a single x-amz-checksum- header or trailer.";
+    BAD_DIGEST = 400 "BadDigest" "The Content-MD5 or checksum value that you specified did not match what we received.";
+    INCOMPLETE_BODY = 400 "IncompleteBody" "The request body is not of the announced length or form.";
+    MISSING_CONTENT_LENGTH = 411 "MissingContentLength" "You must provide the Content-Length HTTP header.";
+    KEY_TOO_LONG = 400 "KeyTooLongError" "Your key is too long";
+    METADATA_TOO_LARGE = 400 "MetadataTooLarge" "Your metadata headers exceed the maximum allowed metadata size";
+    MALFORMED_XML = 400 "MalformedXML" "The XML you provided was not well-formed or did not validate against our published schema";
+    PRECONDITION_FAILED = 412 "PreconditionFailed" "At least one of the pre-conditions you specified did not hold";
+    INTERNAL = 500 "InternalError" "We encountered an internal error. Please try again.";
+    DISK_FULL = 507 "InsufficientStorage" "The server has too little free disk space.";
+    NO_POLICY = 404 "NoSuchBucketPolicy" "The bucket policy does not exist";
+    NO_LIFECYCLE = 404 "NoSuchLifecycleConfiguration" "The lifecycle configuration does not exist";
+    NO_CORS = 404 "NoSuchCORSConfiguration" "The CORS configuration does not exist";
+    NO_TAGS = 404 "NoSuchTagSet" "The TagSet does not exist";
+    NO_ENCRYPTION = 404 "ServerSideEncryptionConfigurationNotFoundError" "The server side encryption configuration was not found";
+    NO_WEBSITE = 404 "NoSuchWebsiteConfiguration" "The specified bucket does not have a website configuration";
+    NO_ACCESS_BLOCK = 404 "NoSuchPublicAccessBlockConfiguration" "The public access block configuration was not found";
+    NO_OBJECT_LOCK = 404 "ObjectLockConfigurationNotFoundError" "Object Lock configuration does not exist for this bucket";
+    NO_REPLICATION = 404 "ReplicationConfigurationNotFoundError" "The replication configuration was not found";
+    NO_OWNERSHIP = 404 "OwnershipControlsNotFoundError" "The bucket ownership controls were not found";
     METHOD_NOT_ALLOWED = 405 "MethodNotAllowed" "The specified method is not allowed against this resource.";
     NOT_IMPLEMENTED = 501 "NotImplemented" "This functionality is not implemented.";
     MALFORMED_HTTP = 400 "BadRequest" "The request is not valid HTTP.";
@@ -52,6 +81,23 @@ impl From<AuthError> for S3Error {
             AuthError::MalformedQuery => S3Error::QUERY_MALFORMED,
             AuthError::UnsupportedV2 => S3Error::SIGV2,
             AuthError::BadContentSha256 => S3Error::BAD_CONTENT_SHA256,
+        }
+    }
+}
+
+impl From<afs_store::Error> for S3Error {
+    fn from(e: afs_store::Error) -> Self {
+        use afs_store::Error;
+        match e {
+            Error::Full => S3Error::DISK_FULL,
+            Error::BucketExists => S3Error::BUCKET_EXISTS,
+            Error::BucketNotEmpty => S3Error::BUCKET_NOT_EMPTY,
+            Error::NoSuchBucket => S3Error::NO_SUCH_BUCKET,
+            Error::ConditionFailed => S3Error::PRECONDITION_FAILED,
+            e => {
+                eprintln!("afs: storage error: {e}");
+                S3Error::INTERNAL
+            }
         }
     }
 }

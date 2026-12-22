@@ -57,8 +57,10 @@ async fn put(w: &StoreWorker, bucket: &str, key: &[u8], data: &[u8]) {
 }
 
 async fn read(object: &Object) -> Vec<u8> {
-    let buf = Vec::with_capacity(object.meta.size as usize);
-    object.read(0, buf).await.unwrap()
+    object
+        .read(0, object.meta.size as usize, vec![])
+        .await
+        .unwrap()
 }
 
 async fn get(w: &StoreWorker, bucket: &str, key: &[u8]) -> Option<Vec<u8>> {
@@ -129,8 +131,8 @@ fn objects_survive_overwrites_restarts_and_rebuilds() {
         check_sizes(&w).await;
         let bucket = w.bucket("b").unwrap();
         let object = w.get(&bucket, b"1048576").await.unwrap().unwrap();
-        let part = object.read(1000, Vec::with_capacity(50)).await.unwrap();
-        assert_eq!(part, content(1 << 20, 2)[1000..1050]);
+        let part = object.read(1000, 50, b"ab".to_vec()).await.unwrap();
+        assert_eq!(part, [b"ab", &content(1 << 20, 2)[1000..1050]].concat());
         assert_eq!(object.meta.headers, new_meta(0).headers);
         assert!(matches!(
             w.create_bucket("b", 1).await,

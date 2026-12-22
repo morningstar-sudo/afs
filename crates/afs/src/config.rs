@@ -4,6 +4,8 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use afs_io::IoMode;
+use afs_s3::ETagMode;
+use std::path::PathBuf;
 
 pub struct Config {
     pub access_key: String,
@@ -12,6 +14,13 @@ pub struct Config {
     pub region: String,
     pub workers: usize,
     pub io: IoMode,
+    pub data: PathBuf,
+    /// Bytes of memory for the cache of the index.
+    pub meta_cache: usize,
+    /// Wait for the disk before a write counts as done.
+    pub sync: bool,
+    pub etag: ETagMode,
+    pub domain: Option<String>,
 }
 
 /// Leaves the secret out, so that logging a config can never leak it.
@@ -24,6 +33,11 @@ impl fmt::Debug for Config {
             .field("region", &self.region)
             .field("workers", &self.workers)
             .field("io", &self.io)
+            .field("data", &self.data)
+            .field("meta_cache", &self.meta_cache)
+            .field("sync", &self.sync)
+            .field("etag", &self.etag)
+            .field("domain", &self.domain)
             .finish()
     }
 }
@@ -71,6 +85,25 @@ impl Config {
                 Some("epoll") => IoMode::Epoll,
                 Some(v) => return Err(invalid("AFS_IO", v, "auto, uring or epoll")),
             },
+            data: optional("AFS_DATA")
+                .unwrap_or_else(|| "/data".into())
+                .into(),
+            meta_cache: match optional("AFS_META_CACHE") {
+                None => 512 << 20,
+                Some(v) => parse_size(&v)
+                    .ok_or_else(|| invalid("AFS_META_CACHE", &v, "a size like 512MiB or 2GiB"))?,
+            },
+            sync: match optional("AFS_SYNC").as_deref() {
+                None | Some("always") => true,
+                Some("none") => false,
+                Some(v) => return Err(invalid("AFS_SYNC", v, "always or none")),
+            },
+            etag: match optional("AFS_ETAG").as_deref() {
+                None | Some("md5") => ETagMode::Md5,
+                Some("fast") => ETagMode::Fast,
+                Some(v) => return Err(invalid("AFS_ETAG", v, "md5 or fast")),
+            },
+            domain: optional("AFS_DOMAIN").map(|d| d.to_ascii_lowercase()),
         })
     }
 }
@@ -79,6 +112,18 @@ pub fn parse_addr(value: Option<String>) -> Result<SocketAddr, ConfigError> {
     let v = value.unwrap_or_else(|| "0.0.0.0:9000".into());
     v.parse()
         .map_err(|_| invalid("AFS_ADDR", &v, "an address like 0.0.0.0:9000"))
+}
+
+fn parse_size(value: &str) -> Option<usize> {
+    let digits = value.trim_end_matches(|c: char| !c.is_ascii_digit());
+    let unit = match value[digits.len()..].trim() {
+        "" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => return None,
+    };
+    digits.parse::<usize>().ok()?.checked_mul(unit)
 }
 
 fn invalid(var: &'static str, value: &str, want: &str) -> ConfigError {
@@ -113,6 +158,17 @@ mod tests {
             std::thread::available_parallelism().unwrap().get()
         );
         assert!(matches!(c.io, IoMode::Auto));
+        assert_eq!(c.data, PathBuf::from("/data"));
+        assert_eq!(c.meta_cache, 512 << 20);
+        assert!(c.sync && c.etag == ETagMode::Md5 && c.domain.is_none());
+    }
+
+    #[test]
+    fn sizes() {
+        for (text, size) in [("4096", 4096), ("3KiB", 3072), ("2 GiB", 2 << 30)] {
+            let c = cfg(&[KEYS[0], KEYS[1], ("AFS_META_CACHE", text)]).unwrap();
+            assert_eq!(c.meta_cache, size);
+        }
     }
 
     #[test]
@@ -131,6 +187,10 @@ mod tests {
             ("AFS_WORKERS", "0"),
             ("AFS_WORKERS", "x"),
             ("AFS_IO", "kqueue"),
+            ("AFS_META_CACHE", "12 parsecs"),
+            ("AFS_META_CACHE", "MiB"),
+            ("AFS_SYNC", "maybe"),
+            ("AFS_ETAG", "sha1"),
         ] {
             assert_eq!(cfg(&[KEYS[0], KEYS[1], (k, v)]).unwrap_err().var, k);
         }

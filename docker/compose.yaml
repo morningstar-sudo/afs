@@ -12,6 +12,12 @@ services:
       AFS_REGION: ${AFS_REGION:-us-east-1}
       AFS_WORKERS: ${AFS_WORKERS:-}
       AFS_IO: ${AFS_IO:-auto}
+      AFS_META_CACHE: ${AFS_META_CACHE:-}
+      AFS_SYNC: ${AFS_SYNC:-always}
+      AFS_ETAG: ${AFS_ETAG:-md5}
+      AFS_DOMAIN: ${AFS_DOMAIN:-}
+    volumes:
+      - data:/data
     # Host networking avoids the cost of NAT.
     network_mode: host
     read_only: true
@@ -26,3 +32,5 @@ services:
       nofile: 1048576
     stop_grace_period: 15s
     restart: unless-stopped
+volumes:
+  data:

@@ -43,6 +43,25 @@ impl ChunkDecoder {
         ChunkDecoder(State::Size)
     }
 
+    /// How much of the current chunk is still to come.
+    pub fn data_left(&self) -> u64 {
+        match self.0 {
+            State::Data(left) => left,
+            _ => 0,
+        }
+    }
+
+    /// Notes that `n` bytes of the current chunk, no more than `data_left`,
+    /// were read without `step`.
+    pub fn skip_data(&mut self, n: u64) {
+        if let State::Data(left) = &mut self.0 {
+            *left -= n;
+            if *left == 0 {
+                self.0 = State::DataEnd;
+            }
+        }
+    }
+
     /// Returns the number of input bytes used up, and what they were.
     pub fn step<'a>(&mut self, input: &'a [u8]) -> Result<(usize, ChunkEvent<'a>), ParseError> {
         let mut used = 0;

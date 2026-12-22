@@ -1,6 +1,7 @@
 use std::io::Write;
 
-/// Appends a response head, blank line included.
+/// Appends a response head, blank line included. Answers that never have a
+/// body get no length either.
 pub fn write_head(
     out: &mut Vec<u8>,
     status: u16,
@@ -13,7 +14,9 @@ pub fn write_head(
     for (name, value) in headers {
         let _ = write!(out, "{name}: {value}\r\n");
     }
-    let _ = write!(out, "content-length: {len}\r\n");
+    if !matches!(status, 204 | 304) {
+        let _ = write!(out, "content-length: {len}\r\n");
+    }
     if !keep_alive {
         out.extend_from_slice(b"connection: close\r\n");
     }

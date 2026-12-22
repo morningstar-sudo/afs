@@ -10,5 +10,12 @@ afs-auth = { path = "../afs-auth" }
 afs-hash = { path = "../afs-hash" }
 afs-http = { path = "../afs-http" }
 afs-io = { path = "../afs-io" }
+afs-store = { path = "../afs-store" }
+base64 = "0.23"
 futures-lite = { version = "2.6", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 httpdate = "1.0"
+quick-xml = "0.43"
+
+[dev-dependencies]
+tempfile = "3.27"

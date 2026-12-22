@@ -1,81 +1,164 @@
 //! The S3 protocol: routing, XML and error codes.
 #![forbid(unsafe_code)]
 
+mod body;
+mod bucket;
+mod checksum;
+mod conditions;
 mod conn;
 mod error;
+mod list;
+mod object;
+mod request;
 mod xml;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, UNIX_EPOCH};
 
-use afs_auth::{Payload, Verifier};
-use afs_hash::sha256;
+use afs_auth::Verifier;
 use afs_http::Head;
+use afs_store::{Object, StoreWorker};
+use body::Body;
 use error::S3Error;
+use request::Request;
 
 pub use conn::{Limits, serve_conn};
 
-pub struct Response {
-    pub status: u16,
-    pub headers: Vec<(&'static str, String)>,
-    pub body: Vec<u8>,
+/// How ETags of new objects are made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ETagMode {
+    /// The MD5 of the content, as in S3.
+    Md5,
+    /// From the size and a CRC-64. Much faster, and looks like the ETag of a
+    /// multipart upload, so that clients do not take it for an MD5.
+    Fast,
 }
 
-/// Answers S3 requests. Shared by all workers.
+/// What all workers share.
 pub struct Service {
-    verifier: Verifier,
+    pub verifier: Verifier,
+    pub region: String,
+    pub etag: ETagMode,
+    /// Also find the bucket in host names below this domain.
+    pub domain: Option<String>,
 }
 
-impl Service {
-    pub fn new(verifier: Verifier) -> Self {
-        Service { verifier }
+/// Answers S3 requests on one thread.
+pub struct Worker {
+    service: Arc<Service>,
+    store: Rc<StoreWorker>,
+    uploads: Cell<usize>,
+}
+
+pub(crate) struct Response {
+    status: u16,
+    headers: Vec<(Cow<'static, str>, String)>,
+    content: Content,
+}
+
+pub(crate) enum Content {
+    Bytes(Vec<u8>),
+    Object {
+        object: Object,
+        start: u64,
+        len: u64,
+    },
+}
+
+impl Content {
+    fn len(&self) -> u64 {
+        match self {
+            Content::Bytes(b) => b.len() as u64,
+            Content::Object { len, .. } => *len,
+        }
+    }
+}
+
+impl Response {
+    fn empty(status: u16) -> Self {
+        Response {
+            status,
+            headers: Vec::with_capacity(12),
+            content: Content::Bytes(Vec::new()),
+        }
     }
 
-    /// Answers one request. `now` is in seconds since 1970.
-    pub fn handle(&self, head: &Head<'_>, body: &[u8], now: i64) -> Response {
-        match self.route(head, body, now) {
-            Ok(xml) => respond(200, &next_request_id(), xml, now),
+    fn xml(body: String) -> Self {
+        let mut r = Response::empty(200).with("content-type", "application/xml");
+        r.content = Content::Bytes(body.into_bytes());
+        r
+    }
+
+    fn with(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+impl Worker {
+    pub fn new(service: Arc<Service>, store: Rc<StoreWorker>) -> Self {
+        Worker {
+            service,
+            store,
+            uploads: Cell::new(0),
+        }
+    }
+
+    pub(crate) async fn handle(&self, head: &Head<'_>, body: &mut Body<'_>, now: u64) -> Response {
+        let secs = (now / 1000) as i64;
+        let result = match self.service.verifier.verify(head, secs) {
+            Ok(auth) => match body.expect(&auth, head) {
+                Ok(()) => self.route(head, body, now).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e.into()),
+        };
+        match result {
+            Ok(response) => finish(response, &next_request_id(), now),
             Err(e) => respond_error(e, head.path, now),
         }
     }
 
-    fn route(&self, head: &Head<'_>, body: &[u8], now: i64) -> Result<Vec<u8>, S3Error> {
-        let auth = self.verifier.verify(head, now)?;
-        if let Payload::Sha256(want) = auth.payload
-            && want != sha256(body)
-        {
-            return Err(S3Error::CONTENT_SHA256_MISMATCH);
+    async fn route(
+        &self,
+        head: &Head<'_>,
+        body: &mut Body<'_>,
+        now: u64,
+    ) -> Result<Response, S3Error> {
+        let req = Request::new(head, self.service.domain.as_deref(), now)?;
+        if req.bucket.is_empty() {
+            return match req.method {
+                "GET" => Ok(self.list_buckets()),
+                _ => Err(S3Error::METHOD_NOT_ALLOWED),
+            };
         }
-        match (head.method, head.path) {
-            ("GET", "/") => Ok(xml::list_buckets()),
-            (_, "/") => Err(S3Error::METHOD_NOT_ALLOWED),
-            // No bucket can exist until there is storage.
-            ("GET" | "HEAD" | "DELETE", _) => Err(S3Error::NO_SUCH_BUCKET),
-            _ => Err(S3Error::NOT_IMPLEMENTED),
+        if req.key.is_empty() {
+            self.route_bucket(&req, body).await
+        } else {
+            self.route_object(&req, body).await
         }
     }
 }
 
-fn respond_error(e: S3Error, resource: &str, now: i64) -> Response {
+fn respond_error(e: S3Error, resource: &str, now: u64) -> Response {
     let id = next_request_id();
-    respond(e.status, &id, e.to_xml(resource, &id), now)
+    let mut response = Response::empty(e.status).with("content-type", "application/xml");
+    response.content = Content::Bytes(e.to_xml(resource, &id));
+    finish(response, &id, now)
 }
 
-fn respond(status: u16, id: &str, body: Vec<u8>, now: i64) -> Response {
-    let now = UNIX_EPOCH + Duration::from_secs(now.max(0) as u64);
-    Response {
-        status,
-        headers: vec![
-            ("server", "AFS".into()),
-            ("date", httpdate::fmt_http_date(now)),
-            ("x-amz-request-id", id.into()),
-            ("content-type", "application/xml".into()),
-        ],
-        body,
-    }
+/// Adds the headers that every response has.
+fn finish(response: Response, id: &str, now: u64) -> Response {
+    let date = UNIX_EPOCH + Duration::from_millis(now);
+    response
+        .with("server", "AFS")
+        .with("date", httpdate::fmt_http_date(date))
+        .with("x-amz-request-id", id)
 }
 
 /// Returns 16 hex digits, never the same twice in one process. Threads take

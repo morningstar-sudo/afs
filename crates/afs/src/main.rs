@@ -5,12 +5,14 @@ mod healthcheck;
 
 use std::error::Error;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use afs_auth::Verifier;
 use afs_io::{Server, ServerConfig, Shutdown};
-use afs_s3::{Limits, Service, serve_conn};
+use afs_s3::{Limits, Service, Worker, serve_conn};
+use afs_store::{Options, Store};
 use config::Config;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -24,7 +26,8 @@ fn main() -> ExitCode {
     let result = match args[..] {
         [] => serve(),
         ["healthcheck"] => healthcheck::run(env),
-        _ => Err("usage: afs [healthcheck]".into()),
+        ["rebuild-index"] => rebuild_index(),
+        _ => Err("usage: afs [healthcheck | rebuild-index]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -39,15 +42,45 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
+fn store_options(config: &Config) -> Options {
+    Options {
+        workers: config.workers,
+        sync: config.sync,
+        meta_cache: config.meta_cache,
+        ..Options::new(&config.data)
+    }
+}
+
+fn open_error(config: &Config, e: afs_store::Error) -> String {
+    format!("cannot open {}: {e}", config.data.display())
+}
+
+/// Makes the index anew from the log, for when it was lost or damaged.
+fn rebuild_index() -> Result<(), Box<dyn Error>> {
+    let config = Config::from_lookup(env)?;
+    let buckets =
+        Store::rebuild_index(store_options(&config)).map_err(|e| open_error(&config, e))?;
+    eprintln!("afs: index rebuilt, {buckets} buckets");
+    Ok(())
+}
+
 fn serve() -> Result<(), Box<dyn Error>> {
     let config = Config::from_lookup(env)?;
     // Before the server is ready, so that no early signal is missed.
     let mut signals = Signals::new([SIGTERM, SIGINT])?;
 
-    let verifier = Verifier::new(config.access_key, config.secret_key, config.region);
-    let service = Arc::new(Service::new(verifier));
+    if !config.sync {
+        eprintln!("afs: AFS_SYNC=none, a power failure can lose or damage recent writes");
+    }
+    let store = Store::open(store_options(&config)).map_err(|e| open_error(&config, e))?;
+    let service = Arc::new(Service {
+        verifier: Verifier::new(config.access_key, config.secret_key, config.region.clone()),
+        region: config.region,
+        etag: config.etag,
+        domain: config.domain,
+    });
     let shutdown = Shutdown::new();
-    let server = Server::start(
+    let server = Server::start_with(
         ServerConfig {
             addr: config.addr,
             workers: config.workers,
@@ -55,7 +88,13 @@ fn serve() -> Result<(), Box<dyn Error>> {
             max_conns_per_worker: MAX_CONNS_PER_WORKER,
         },
         shutdown.clone(),
-        move |conn| serve_conn(service.clone(), conn, Limits::default()),
+        {
+            let store = store.clone();
+            move |i| {
+                let worker = Rc::new(Worker::new(service.clone(), store.worker(i)));
+                Ok(move |conn| serve_conn(worker.clone(), conn, Limits::default()))
+            }
+        },
     )
     .map_err(|e| format!("cannot start on {}: {e}", config.addr))?;
     eprintln!(
@@ -73,6 +112,7 @@ fn serve() -> Result<(), Box<dyn Error>> {
     shutdown.wait_blocking();
     eprintln!("afs stopping");
     if server.join(SHUTDOWN_GRACE) {
+        store.close()?;
         Ok(())
     } else {
         Err("a worker failed, or connections did not finish in time".into())

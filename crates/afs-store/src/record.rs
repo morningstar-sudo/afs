@@ -39,6 +39,18 @@ pub struct ETag {
     pub parts: u32,
 }
 
+impl std::fmt::Display for ETag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for b in self.hash {
+            write!(f, "{b:02x}")?;
+        }
+        match self.parts {
+            0 => Ok(()),
+            n => write!(f, "-{n}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checksum {
     /// Chosen by the caller, who also gives it its meaning.

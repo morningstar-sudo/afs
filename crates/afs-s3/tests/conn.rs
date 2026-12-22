@@ -1,88 +1,18 @@
+//! How connections behave, whatever the requests are about.
+
+mod common;
+
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use afs_auth::Verifier;
-use afs_io::{IoMode, Server, ServerConfig, Shutdown};
-use afs_s3::{Limits, Service, serve_conn};
+use afs_io::IoMode;
+use afs_s3::Limits;
+use common::*;
 
 const GET: &[u8] = b"GET /b HTTP/1.1\r\nHost: h\r\n\r\n";
-
-struct Running {
-    addr: SocketAddr,
-    shutdown: Shutdown,
-    server: Server,
-}
-
-fn start(io: IoMode, max_conns_per_worker: usize, limits: Limits) -> Running {
-    let shutdown = Shutdown::new();
-    let verifier = Verifier::new("key".into(), "secret".into(), "us-east-1".into());
-    let service = Arc::new(Service::new(verifier));
-    let cfg = ServerConfig {
-        addr: "127.0.0.1:0".parse().unwrap(),
-        workers: 1,
-        io,
-        max_conns_per_worker,
-    };
-    let server = Server::start(cfg, shutdown.clone(), move |conn| {
-        serve_conn(service.clone(), conn, limits)
-    })
-    .unwrap();
-    Running {
-        addr: server.local_addr(),
-        shutdown,
-        server,
-    }
-}
-
-/// Runs a test on both backends and checks that the server stops cleanly.
-fn on_both(max_conns: usize, limits: Limits, test: impl Fn(&Running)) {
-    for io in [IoMode::Uring, IoMode::Epoll] {
-        let running = start(io, max_conns, limits);
-        test(&running);
-        running.shutdown.trigger();
-        assert!(running.server.join(Duration::from_secs(5)), "{io:?}");
-    }
-}
-
-fn connect(r: &Running) -> TcpStream {
-    let c = TcpStream::connect(r.addr).unwrap();
-    c.set_nodelay(true).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    c
-}
-
-struct Reply {
-    status: u16,
-    head: String,
-    body: String,
-}
-
-/// Reads one response, and not a byte past it.
-fn read_reply(c: &mut TcpStream, has_body: bool) -> Reply {
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        let mut b = [0];
-        c.read_exact(&mut b).unwrap();
-        head.push(b[0]);
-    }
-    let head = String::from_utf8(head).unwrap();
-    let len = head
-        .lines()
-        .find_map(|l| l.strip_prefix("content-length: "))
-        .unwrap()
-        .parse()
-        .unwrap();
-    let mut body = vec![0; if has_body { len } else { 0 }];
-    c.read_exact(&mut body).unwrap();
-    Reply {
-        status: head[9..12].parse().unwrap(),
-        head,
-        body: String::from_utf8(body).unwrap(),
-    }
-}
 
 #[track_caller]
 fn assert_closed(c: &mut TcpStream) {
@@ -97,9 +27,8 @@ fn assert_refused(r: &Running, raw: &[u8], status: u16, code: &str) {
     let mut c = connect(r);
     c.write_all(raw).unwrap();
     let reply = read_reply(&mut c, true);
-    assert_eq!(reply.status, status);
     assert!(reply.head.contains("connection: close"), "{}", reply.head);
-    assert!(reply.body.contains(&format!("<Code>{code}</Code>")));
+    reply.assert_error(status, code);
     assert_closed(&mut c);
 }
 
@@ -112,7 +41,7 @@ fn byte_by_byte() {
         }
         let reply = read_reply(&mut c, true);
         assert_eq!(reply.status, 403);
-        assert!(reply.body.contains("<Resource>/b</Resource>"));
+        assert!(reply.text().contains("<Resource>/b</Resource>"));
     });
 }
 
@@ -123,10 +52,10 @@ fn pipelined() {
         let put = "PUT /one HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
         c.write_all(&[put.as_bytes(), GET, &GET[..9]].concat())
             .unwrap();
-        assert!(read_reply(&mut c, true).body.contains("/one<"));
-        assert!(read_reply(&mut c, true).body.contains("/b<"));
+        assert!(read_reply(&mut c, true).text().contains("/one<"));
+        assert!(read_reply(&mut c, true).text().contains("/b<"));
         c.write_all(&GET[9..]).unwrap();
-        assert!(read_reply(&mut c, true).body.contains("/b<"));
+        assert!(read_reply(&mut c, true).text().contains("/b<"));
     });
 }
 
@@ -167,22 +96,27 @@ fn head_has_no_body() {
 
 #[test]
 fn bad_requests_are_refused() {
-    let limits = Limits {
-        max_body: 100,
-        ..Limits::default()
-    };
-    on_both(10, limits, |r| {
+    on_both(10, Limits::default(), |r| {
         assert_refused(r, b"nonsense\r\n\r\n", 400, "BadRequest");
         let long = format!("GET / HTTP/1.1\r\nHost: h\r\nX: {}", "a".repeat(200_000));
         assert_refused(r, long.as_bytes(), 431, "RequestHeaderSectionTooLarge");
-        let chunked =
-            b"PUT /b/k HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-        assert_refused(r, chunked, 501, "NotImplemented");
-        let big = format!(
-            "PUT /b/k HTTP/1.1\r\nHost: h\r\nContent-Length: 101\r\n\r\n{}",
-            "x".repeat(101)
-        );
-        assert_refused(r, big.as_bytes(), 413, "EntityTooLarge");
+        // Some parsers would end the head at the bare line feeds.
+        let smuggled = b"GET / HTTP/1.1\nHost: h\n\nGET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        assert_refused(r, smuggled, 400, "BadRequest");
+    });
+}
+
+#[test]
+fn unsigned_bodies_are_not_read() {
+    on_both(10, Limits::default(), |r| {
+        // Not a byte of the body was sent, and the answer comes all the same.
+        for framing in ["Content-Length: 100000000", "Transfer-Encoding: chunked"] {
+            let raw = format!("PUT /b/k HTTP/1.1\r\nHost: h\r\n{framing}\r\n\r\n");
+            assert_refused(r, raw.as_bytes(), 403, "AccessDenied");
+        }
+        let raw = b"PUT /b/k HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\
+                    Expect: 100-continue\r\n\r\n";
+        assert_refused(r, raw, 403, "AccessDenied");
     });
 }
 
@@ -190,15 +124,64 @@ fn bad_requests_are_refused() {
 fn expect_continue() {
     on_both(10, Limits::default(), |r| {
         let mut c = connect(r);
-        c.write_all(
-            b"PUT /b HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n",
-        )
-        .unwrap();
+        call(&mut c, "PUT", "/bkt", &[], b"");
+        let headers = [("content-length", "2"), ("expect", "100-continue")];
+        let signed = sign("PUT", "/bkt/k", "", &hash(b"hi"), &headers, unix_now());
+        c.write_all(signed.head.as_bytes()).unwrap();
         let mut b = [0; 25];
         c.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"HTTP/1.1 100 Continue\r\n\r\n");
         c.write_all(b"hi").unwrap();
-        assert_eq!(read_reply(&mut c, true).status, 403);
+        assert_eq!(read_reply(&mut c, true).status, 200);
+        assert_eq!(call(&mut c, "GET", "/bkt/k", &[], b"").body, b"hi");
+    });
+}
+
+#[test]
+fn upload_cut_short_changes_nothing() {
+    on_both(10, Limits::default(), |r| {
+        let mut c = connect(r);
+        call(&mut c, "PUT", "/bkt", &[], b"");
+        call(&mut c, "PUT", "/bkt/k", &[], b"old");
+        for len in ["1000", "1000000"] {
+            let headers = [("content-length", len)];
+            let signed = sign(
+                "PUT",
+                "/bkt/k",
+                "",
+                "UNSIGNED-PAYLOAD",
+                &headers,
+                unix_now(),
+            );
+            let mut cut = connect(r);
+            cut.write_all(signed.head.as_bytes()).unwrap();
+            cut.write_all(&[b'x'; 900]).unwrap();
+            drop(cut);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(call(&mut c, "GET", "/bkt/k", &[], b"").body, b"old");
+        let streams = std::fs::read_dir(r.dir.path().join("blob")).unwrap();
+        for stream in streams {
+            let files = std::fs::read_dir(stream.unwrap().path()).unwrap();
+            assert_eq!(files.count(), 0);
+        }
+    });
+}
+
+#[test]
+fn large_objects_go_both_ways() {
+    let data: Vec<u8> = (0..5_000_003u32).map(|i| (i ^ (i >> 8)) as u8).collect();
+    on_both(10, Limits::default(), |r| {
+        let mut c = connect(r);
+        call(&mut c, "PUT", "/bkt", &[], b"");
+        assert_eq!(call(&mut c, "PUT", "/bkt/k", &[], &data).status, 200);
+        assert!(call(&mut c, "GET", "/bkt/k", &[], b"").body == data);
+        for (from, to) in [(0, 0), (70_000, 70_000 + 262_143), (1, 5_000_002)] {
+            let range = format!("bytes={from}-{to}");
+            let part = call(&mut c, "GET", "/bkt/k", &[("range", &range)], b"");
+            assert_eq!(part.status, 206);
+            assert!(part.body == data[from..=to], "{range}");
+        }
     });
 }
 
@@ -252,9 +235,18 @@ fn idle_and_stalled_body_time_out() {
         read_reply(&mut used, true);
         assert_closed(&mut used);
         let mut stalled = connect(r);
-        stalled
-            .write_all(b"PUT /b HTTP/1.1\r\nHost: h\r\nContent-Length: 9\r\n\r\nx")
-            .unwrap();
+        call(&mut stalled, "PUT", "/bkt", &[], b"");
+        let headers = [("content-length", "9")];
+        let signed = sign(
+            "PUT",
+            "/bkt/k",
+            "",
+            "UNSIGNED-PAYLOAD",
+            &headers,
+            unix_now(),
+        );
+        stalled.write_all(signed.head.as_bytes()).unwrap();
+        stalled.write_all(b"x").unwrap();
         assert_closed(&mut stalled);
         assert!(start.elapsed() < Duration::from_secs(3));
     });
