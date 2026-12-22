@@ -37,5 +37,5 @@ def test_configuration(s3, bucket, error):
         (s3.get_bucket_website, "NoSuchWebsiteConfiguration"),
     ]:
         assert error(call, Bucket=bucket) == (404, code)
-    for call in [s3.get_bucket_acl, s3.list_object_versions, s3.list_multipart_uploads]:
+    for call in [s3.get_bucket_acl, s3.list_object_versions]:
         assert error(call, Bucket=bucket) == (501, "NotImplemented")

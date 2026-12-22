@@ -6,8 +6,10 @@ mod bucket;
 mod checksum;
 mod conditions;
 mod conn;
+mod copy;
 mod error;
 mod list;
+mod multipart;
 mod object;
 mod request;
 mod xml;
@@ -61,6 +63,10 @@ pub(crate) struct Response {
     content: Content,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is only one per connection"
+)]
 pub(crate) enum Content {
     Bytes(Vec<u8>),
     Object {
@@ -149,6 +155,9 @@ fn respond_error(e: S3Error, resource: &str, now: u64) -> Response {
     let id = next_request_id();
     let mut response = Response::empty(e.status).with("content-type", "application/xml");
     response.content = Content::Bytes(e.to_xml(resource, &id));
+    if let Some(size) = e.size {
+        response = response.with("content-range", format!("bytes */{size}"));
+    }
     finish(response, &id, now)
 }
 

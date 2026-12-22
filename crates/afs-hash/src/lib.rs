@@ -6,7 +6,7 @@ use subtle::ConstantTimeEq;
 
 mod stream;
 
-pub use stream::{Crc, CrcKind, Md5, Sha1, Sha256, crc32c};
+pub use stream::{Crc, CrcKind, Md5, Sha1, Sha256, crc_combine, crc32c};
 
 /// SHA-256 of the empty string.
 pub const EMPTY_SHA256: [u8; 32] = [
@@ -36,7 +36,7 @@ pub fn hex(digest: &[u8; 32]) -> [u8; 64] {
 }
 
 /// Accepts exactly 64 lowercase hex digits.
-pub fn unhex(s: &[u8]) -> Option<[u8; 32]> {
+pub fn unhex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
     fn digit(c: u8) -> Option<u8> {
         match c {
             b'0'..=b'9' => Some(c - b'0'),
@@ -44,8 +44,10 @@ pub fn unhex(s: &[u8]) -> Option<[u8; 32]> {
             _ => None,
         }
     }
-    let s: &[u8; 64] = s.try_into().ok()?;
-    let mut out = [0; 32];
+    if s.len() != 2 * N {
+        return None;
+    }
+    let mut out = [0; N];
     for (i, o) in out.iter_mut().enumerate() {
         *o = digit(s[2 * i])? << 4 | digit(s[2 * i + 1])?;
     }
@@ -85,10 +87,10 @@ mod tests {
     #[test]
     fn unhex_is_strict() {
         let d = sha256(b"abc");
-        assert_eq!(unhex(&hex(&d)), Some(d));
-        assert_eq!(unhex(&hex(&d)[..63]), None);
-        assert_eq!(unhex(&[b'A'; 64]), None);
-        assert_eq!(unhex(&[b'g'; 64]), None);
+        assert_eq!(unhex::<32>(&hex(&d)), Some(d));
+        assert_eq!(unhex::<32>(&hex(&d)[..63]), None);
+        assert_eq!(unhex::<32>(&[b'A'; 64]), None);
+        assert_eq!(unhex::<32>(&[b'g'; 64]), None);
     }
 
     #[test]

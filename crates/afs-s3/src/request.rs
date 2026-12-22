@@ -65,7 +65,7 @@ pub(crate) fn text(value: &[u8]) -> Result<&str, S3Error> {
     str::from_utf8(value).map_err(|_| S3Error::INVALID_ARGUMENT)
 }
 
-fn decode(s: &str) -> Result<String, S3Error> {
+pub(crate) fn decode(s: &str) -> Result<String, S3Error> {
     let bytes = percent_decode(s).ok_or(S3Error::INVALID_URI)?;
     String::from_utf8(bytes).map_err(|_| S3Error::INVALID_URI)
 }

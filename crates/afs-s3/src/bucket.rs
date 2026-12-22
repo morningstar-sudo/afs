@@ -4,14 +4,13 @@ use std::sync::Arc;
 
 use afs_store::{Bucket, ObjectMeta};
 use futures_util::future::join_all;
-use quick_xml::events::Event;
 
 use crate::body::Body;
 use crate::checksum::Digests;
 use crate::conditions;
 use crate::error::S3Error;
 use crate::request::Request;
-use crate::xml::Xml;
+use crate::xml::{self, Xml};
 use crate::{Response, Worker};
 
 const MAX_CONFIG: usize = 64 * 1024;
@@ -75,6 +74,7 @@ impl Worker {
                 Ok(Response::empty(204))
             }
             ("POST", Some("delete")) => self.delete_objects(req, body).await,
+            ("GET", Some("uploads")) => self.list_uploads(req).await,
             ("GET", Some(about)) => {
                 self.bucket(req)?;
                 self.describe(about)
@@ -140,7 +140,7 @@ impl Worker {
         let mut digests = Digests::new(req, false)?;
         let xml = body.read_all(MAX_DELETE).await?;
         digests.update(&xml);
-        digests.finish(body)?;
+        digests.finish(Some(body))?;
         let Deletion { targets, quiet } = parse_delete(&xml).ok_or(S3Error::MALFORMED_XML)?;
 
         // All at once, so that they share the syncs of the log.
@@ -234,63 +234,33 @@ struct Deletion {
     quiet: bool,
 }
 
-fn parse_delete(xml: &[u8]) -> Option<Deletion> {
-    let mut reader = quick_xml::Reader::from_str(str::from_utf8(xml).ok()?);
+fn parse_delete(text: &[u8]) -> Option<Deletion> {
     let mut found = Deletion {
         targets: Vec::new(),
         quiet: false,
     };
-    let mut path: Vec<String> = Vec::new();
-    let mut text = String::new();
     let mut target = Target::default();
     let mut has_key = false;
-    loop {
-        match reader.read_event().ok()? {
-            Event::Start(tag) => {
-                path.push(tag.local_name().as_ref().to_owned());
-                text.clear();
-                if path.len() == 1 && path[0] != "Delete" {
-                    return None;
-                }
+    xml::read(text, "Delete", |path, text| {
+        match path {
+            ["Object", "Key"] => {
+                target.key = text;
+                has_key = true;
             }
-            Event::Empty(tag) if path.is_empty() || tag.local_name().as_ref() == "Key" => {
-                return None;
+            ["Object", "ETag"] => target.etag = Some(text),
+            ["Object", "VersionId"] => target.version = Some(text).filter(|v| !v.is_empty()),
+            ["Object", _] => target.has_more = true,
+            ["Object"] if std::mem::take(&mut has_key) => {
+                found.targets.push(std::mem::take(&mut target));
             }
-            Event::Text(t) => text.push_str(&t),
-            Event::CData(t) => text.push_str(&t),
-            Event::GeneralRef(r) => match r.resolve_char_ref().ok()? {
-                Some(c) => text.push(c),
-                None => text.push_str(quick_xml::escape::resolve_predefined_entity(&r)?),
-            },
-            Event::End(_) => {
-                let names: Vec<&str> = path.iter().map(String::as_str).collect();
-                match names[..] {
-                    [_, "Object", "Key"] => {
-                        target.key = std::mem::take(&mut text);
-                        has_key = true;
-                    }
-                    [_, "Object", "ETag"] => target.etag = Some(std::mem::take(&mut text)),
-                    [_, "Object", "VersionId"] => {
-                        target.version = Some(std::mem::take(&mut text));
-                    }
-                    [_, "Object", _] => target.has_more = true,
-                    [_, "Object"] if std::mem::take(&mut has_key) => {
-                        found.targets.push(std::mem::take(&mut target));
-                    }
-                    [_, "Object"] => return None,
-                    [_, "Quiet"] => found.quiet = text.trim() == "true",
-                    _ => {}
-                }
-                path.pop();
-                text.clear();
-            }
-            Event::Eof => break,
-            Event::DocType(_) => return None,
+            ["Object"] => return None,
+            ["Quiet"] => found.quiet = text.trim() == "true",
             _ => {}
         }
-    }
+        Some(())
+    })?;
     let count = found.targets.len();
-    (path.is_empty() && (1..=MAX_DELETE_KEYS).contains(&count)).then_some(found)
+    (1..=MAX_DELETE_KEYS).contains(&count).then_some(found)
 }
 
 #[cfg(test)]

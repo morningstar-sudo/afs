@@ -1,12 +1,13 @@
 //! The keep-alive loop of one connection.
 
+use std::pin::pin;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use afs_http::{Head, MAX_HEAD, ParseError, parse_head, write_head};
 use afs_io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufResult, Conn, FilePipe, IntoInner,
-    IoBuf, Stopping, TcpStream, timeout_at,
+    AsyncRead, AsyncReadExt, AsyncWrite, BufResult, Conn, FilePipe, IntoInner, IoBuf, Stopping,
+    TcpStream, timeout_at, unsent_bytes,
 };
 use futures_lite::future::{or, yield_now, zip};
 
@@ -266,18 +267,24 @@ impl Session {
             return self.flush().await;
         }
         if len >= PIPE_MIN
-            && let Some((file, offset)) = object.file()
             && let Ok(Some(mut pipe)) = FilePipe::new().await
         {
             self.flush().await?;
             self.output = first;
             self.flush().await?;
             while sent < len {
-                self.take_turn().await;
-                let deadline = Instant::now() + self.limits.idle_timeout;
-                let send = pipe.send(file, offset + start + sent, len - sent, &self.stream);
-                let done = timeout_at(deadline, send).await.map_err(|_| End::Hangup)?;
-                sent += done.map_err(|_| End::Hangup)? as u64;
+                let at = start + sent;
+                let piece = object.piece(at).await.map_err(cannot_read)?;
+                let max = (len - sent).min(piece.len);
+                let filled = pipe.fill(&piece.file, piece.offset, max).await;
+                let mut left = filled.map_err(|e| cannot_read(e.into()))?;
+                sent += left as u64;
+                while left > 0 {
+                    self.take_turn().await;
+                    let drain = pipe.drain(left, &self.stream);
+                    let done = until_stalled(&self.stream, self.limits.idle_timeout, drain).await;
+                    left -= done?.map_err(|_| End::Hangup)?;
+                }
             }
             return Ok(());
         }
@@ -288,20 +295,13 @@ impl Session {
             self.take_turn().await;
             spare.clear();
             let n = (len - sent).min(PIECE as u64) as usize;
-            let deadline = Instant::now() + self.limits.idle_timeout;
             let (next, written) = zip(
                 object.read(start + sent, n, spare),
-                timeout_at(deadline, self.stream.write_all(piece)),
+                write_all(&self.stream, piece, self.limits.idle_timeout),
             )
             .await;
-            let BufResult(done, old) = written.map_err(|_| End::Hangup)?;
-            done.map_err(|_| End::Hangup)?;
-            piece = next.map_err(|e| {
-                // Too late to tell the client in any other way.
-                eprintln!("afs: cannot read an object: {e}");
-                End::Hangup
-            })?;
-            spare = old;
+            spare = written?;
+            piece = next.map_err(cannot_read)?;
             sent += n as u64;
             if n == 0 {
                 self.output = piece;
@@ -313,12 +313,9 @@ impl Session {
 
     async fn flush(&mut self) -> Result<(), End> {
         self.take_turn().await;
-        let deadline = Instant::now() + self.limits.idle_timeout;
         let buf = std::mem::take(&mut self.output);
-        let write = timeout_at(deadline, self.stream.write_all(buf)).await;
-        let BufResult(done, buf) = write.map_err(|_| End::Hangup)?;
-        self.output = buf;
-        done.map_err(|_| End::Hangup)
+        self.output = write_all(&self.stream, buf, self.limits.idle_timeout).await?;
+        Ok(())
     }
 
     /// Ends our side, then discards what the client still sends. Closing with
@@ -336,6 +333,57 @@ impl Session {
             }
         }
     }
+}
+
+/// Waits for something to be sent, as long as the client takes what we sent
+/// before. A write alone does not tell, since it can wait until a third of a
+/// large buffer in the kernel is free.
+async fn until_stalled<F: Future>(
+    stream: &TcpStream,
+    idle_timeout: Duration,
+    write: F,
+) -> Result<F::Output, End> {
+    let mut write = pin!(write);
+    let mut unsent = unsent_bytes(stream).map_err(|_| End::Hangup)?;
+    loop {
+        let deadline = Instant::now() + idle_timeout;
+        if let Ok(done) = timeout_at(deadline, write.as_mut()).await {
+            return Ok(done);
+        }
+        let now = unsent_bytes(stream).map_err(|_| End::Hangup)?;
+        // More is progress, too: the write has put a part of its data there.
+        if now == unsent {
+            return Err(End::Hangup);
+        }
+        unsent = now;
+    }
+}
+
+/// Sends all of a buffer and gives it back. However slow the client is, it is
+/// not cut off as long as it keeps taking something.
+async fn write_all(
+    stream: &TcpStream,
+    mut buf: Vec<u8>,
+    idle_timeout: Duration,
+) -> Result<Vec<u8>, End> {
+    let mut sent = 0;
+    while sent < buf.len() {
+        let mut to = stream;
+        let write = to.write(buf.slice(sent..));
+        let BufResult(n, rest) = until_stalled(stream, idle_timeout, write).await?;
+        buf = rest.into_inner();
+        match n {
+            Ok(n @ 1..) => sent += n,
+            _ => return Err(End::Hangup),
+        }
+    }
+    Ok(buf)
+}
+
+/// It is too late to tell the client in any other way than by hanging up.
+fn cannot_read(e: afs_store::Error) -> End {
+    eprintln!("afs: cannot read an object: {e}");
+    End::Hangup
 }
 
 fn parsed(bytes: &[u8]) -> Result<Head<'_>, End> {

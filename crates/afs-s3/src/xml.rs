@@ -1,8 +1,15 @@
 use std::fmt::Write;
 
+use afs_store::Checksum;
+use quick_xml::events::Event;
+
+use crate::checksum;
+
 pub(crate) const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 const NAMESPACE: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 const OWNER: &str = "afs";
+/// Nothing that we read is nested deeper.
+const MAX_DEPTH: usize = 8;
 
 /// A document in the S3 namespace, written front to back.
 pub(crate) struct Xml {
@@ -36,6 +43,18 @@ impl Xml {
 
     pub fn element(&mut self, name: &str, text: &str) {
         element(&mut self.out, name, text);
+    }
+
+    /// The value goes with parts and objects, its type only with objects.
+    pub fn checksum(&mut self, checksum: Option<&Checksum>, with_type: bool) {
+        let Some(c) = checksum else {
+            return;
+        };
+        let name = format!("Checksum{}", checksum::name(c.algorithm));
+        self.element(&name, &checksum::to_text(c));
+        if with_type {
+            self.element("ChecksumType", checksum::type_name(c));
+        }
     }
 
     pub fn owner(&mut self, name: &str) {
@@ -81,6 +100,61 @@ fn escape(out: &mut String, text: &str) {
             _ => out.push(c),
         }
     }
+}
+
+/// Reads a document whose root has the given name. `each` gets every element at
+/// its end: the names from below the root down to it, and the text in it. The
+/// result is `None` if the document is damaged, or if `each` says so.
+pub(crate) fn read(
+    xml: &[u8],
+    root: &str,
+    mut each: impl FnMut(&[&str], String) -> Option<()>,
+) -> Option<()> {
+    let mut reader = quick_xml::Reader::from_str(str::from_utf8(xml).ok()?);
+    let mut path: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut done = false;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                path.push(tag.local_name().as_ref().to_owned());
+                text.clear();
+                if done || (path.len() == 1 && path[0] != root) || path.len() > MAX_DEPTH {
+                    return None;
+                }
+            }
+            Event::Empty(tag) => {
+                let name = tag.local_name();
+                let mut names: Vec<&str> = path.iter().map(String::as_str).collect();
+                names.push(name.as_ref());
+                if names.len() == 1 {
+                    return None;
+                }
+                each(&names[1..], String::new())?;
+                text.clear();
+            }
+            Event::Text(t) => text.push_str(&t),
+            Event::CData(t) => text.push_str(&t),
+            Event::GeneralRef(r) => match r.resolve_char_ref().ok()? {
+                Some(c) => text.push(c),
+                None => text.push_str(quick_xml::escape::resolve_predefined_entity(&r)?),
+            },
+            Event::End(_) => {
+                let names: Vec<&str> = path.iter().map(String::as_str).collect();
+                match &names[..] {
+                    [_] => done = true,
+                    [_, names @ ..] => each(names, std::mem::take(&mut text))?,
+                    [] => return None,
+                }
+                path.pop();
+                text.clear();
+            }
+            Event::Eof => break,
+            Event::DocType(_) => return None,
+            _ => {}
+        }
+    }
+    (done && path.is_empty()).then_some(())
 }
 
 /// Year, month and day of a day counted from 1970-01-01. This is

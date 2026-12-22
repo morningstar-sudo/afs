@@ -6,7 +6,7 @@ use afs_store::ListQuery;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use crate::checksum::algorithm_name;
+use crate::checksum;
 use crate::error::S3Error;
 use crate::request::Request;
 use crate::xml::Xml;
@@ -27,6 +27,50 @@ fn read_token(token: &str) -> Option<Vec<u8>> {
     (crc32c(key).to_be_bytes() == crc).then(|| key.to_vec())
 }
 
+/// How many entries to list at most.
+pub(crate) fn max_count(req: &Request<'_>, name: &str) -> Result<usize, S3Error> {
+    match req.query(name) {
+        None | Some("") => Ok(MAX_KEYS),
+        Some(n) => match n.parse::<u32>() {
+            Ok(n) if n <= i32::MAX as u32 => Ok(MAX_KEYS.min(n as usize)),
+            _ => Err(S3Error::INVALID_ARGUMENT),
+        },
+    }
+}
+
+/// How keys are written in a listing.
+pub(crate) struct Names {
+    url_encoded: bool,
+}
+
+impl Names {
+    pub fn new(req: &Request<'_>) -> Result<Names, S3Error> {
+        let url_encoded = match req.query("encoding-type") {
+            None | Some("") => false,
+            Some("url") => true,
+            Some(_) => return Err(S3Error::INVALID_ARGUMENT),
+        };
+        Ok(Names { url_encoded })
+    }
+
+    pub fn show(&self, name: &[u8]) -> String {
+        if self.url_encoded {
+            let mut out = String::with_capacity(name.len() + 16);
+            uri_encode(name, true, &mut out);
+            out
+        } else {
+            // Keys are checked to be text before they are stored.
+            String::from_utf8_lossy(name).into_owned()
+        }
+    }
+
+    pub fn describe(&self, xml: &mut Xml) {
+        if self.url_encoded {
+            xml.element("EncodingType", "url");
+        }
+    }
+}
+
 impl Worker {
     pub(crate) async fn list_objects(&self, req: &Request<'_>) -> Result<Response, S3Error> {
         let bucket = self.bucket(req)?;
@@ -35,18 +79,8 @@ impl Worker {
             Some("2") => true,
             Some(_) => return Err(S3Error::INVALID_ARGUMENT),
         };
-        let max_keys = match req.query("max-keys") {
-            None | Some("") => MAX_KEYS,
-            Some(n) => match n.parse::<u32>() {
-                Ok(n) if n <= i32::MAX as u32 => MAX_KEYS.min(n as usize),
-                _ => return Err(S3Error::INVALID_ARGUMENT),
-            },
-        };
-        let url_encoded = match req.query("encoding-type") {
-            None | Some("") => false,
-            Some("url") => true,
-            Some(_) => return Err(S3Error::INVALID_ARGUMENT),
-        };
+        let max_keys = max_count(req, "max-keys")?;
+        let names = Names::new(req)?;
         let token = req.query("continuation-token").filter(|_| v2);
         let after_name = if v2 { "start-after" } else { "marker" };
         let after = match token {
@@ -66,16 +100,7 @@ impl Worker {
         };
         let page = self.store.list(&bucket, query).await?;
 
-        let encode = |name: &str| match url_encoded {
-            false => name.to_owned(),
-            true => {
-                let mut out = String::with_capacity(name.len() + 16);
-                uri_encode(name.as_bytes(), true, &mut out);
-                out
-            }
-        };
-        // Keys are checked to be text before they are stored.
-        let key_text = |key: &[u8]| encode(&String::from_utf8_lossy(key));
+        let encode = |name: &str| names.show(name.as_bytes());
         let mut xml = Xml::new("ListBucketResult");
         xml.element("Name", &bucket.name);
         xml.element("Prefix", &encode(prefix));
@@ -83,9 +108,7 @@ impl Worker {
             xml.element("Delimiter", &encode(delimiter));
         }
         xml.element("MaxKeys", &max_keys.to_string());
-        if url_encoded {
-            xml.element("EncodingType", "url");
-        }
+        names.describe(&mut xml);
         xml.element(
             "IsTruncated",
             if page.next.is_some() { "true" } else { "false" },
@@ -105,18 +128,18 @@ impl Worker {
         } else {
             xml.element("Marker", &encode(req.query("marker").unwrap_or_default()));
             if let Some(next) = &page.next {
-                xml.element("NextMarker", &key_text(next));
+                xml.element("NextMarker", &names.show(next));
             }
         }
         let with_owner = !v2 || req.query("fetch-owner") == Some("true");
         for (key, meta) in &page.objects {
             xml.open("Contents");
-            xml.element("Key", &key_text(key));
+            xml.element("Key", &names.show(key));
             xml.time("LastModified", meta.modified_ms);
             xml.element("ETag", &format!("\"{}\"", meta.etag));
-            if let Some(name) = meta.checksum.as_ref().and_then(algorithm_name) {
-                xml.element("ChecksumAlgorithm", &name);
-                xml.element("ChecksumType", "FULL_OBJECT");
+            if let Some(c) = &meta.checksum {
+                xml.element("ChecksumAlgorithm", &checksum::name(c.algorithm));
+                xml.element("ChecksumType", checksum::type_name(c));
             }
             xml.element("Size", &meta.size.to_string());
             if with_owner {
@@ -127,7 +150,7 @@ impl Worker {
         }
         for prefix in &page.prefixes {
             xml.open("CommonPrefixes");
-            xml.element("Prefix", &key_text(prefix));
+            xml.element("Prefix", &names.show(prefix));
             xml.close("CommonPrefixes");
         }
         Ok(Response::xml(xml.finish()))

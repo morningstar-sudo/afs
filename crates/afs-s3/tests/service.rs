@@ -114,8 +114,8 @@ fn missing_things() {
         call(c, "PUT", "/bkt", &[], b"");
         call(c, "GET", "/bkt/k", &[], b"").assert_error(404, "NoSuchKey");
         assert_eq!(call(c, "DELETE", "/bkt/k", &[], b"").status, 204);
-        let copy = [("x-amz-copy-source", "/bkt/x")];
-        call(c, "PUT", "/bkt/k", &copy, b"").assert_error(501, "NotImplemented");
+        let tags = [("x-amz-tagging", "a=b")];
+        call(c, "PUT", "/bkt/k", &tags, b"").assert_error(501, "NotImplemented");
     });
 }
 

@@ -31,27 +31,23 @@ impl FilePipe {
         Ok(Some(FilePipe { rx, tx, size }))
     }
 
-    /// Sends a piece of at most `max` bytes that begins at `at`, and returns
-    /// its size. After an error the pipe may not be used again.
-    pub async fn send(
-        &mut self,
-        file: &File,
-        at: u64,
-        max: u64,
-        to: &TcpStream,
-    ) -> io::Result<usize> {
+    /// Fills the empty pipe with at most `max` bytes that begin at `at`, and
+    /// returns how many there are now. After an error here or in `drain` the
+    /// pipe may not be used again.
+    pub async fn fill(&mut self, file: &File, at: u64, max: u64) -> io::Result<usize> {
         let max = usize::try_from(max).unwrap_or(usize::MAX).min(self.size);
-        let n = splice(file, &self.tx, max).offset_in(at as i64).await?;
-        let mut left = n;
-        while left > 0 {
-            match splice(&self.rx, to, left).await? {
-                0 => return Err(io::ErrorKind::WriteZero.into()),
-                sent => left -= sent,
-            }
-        }
-        match n {
+        match splice(file, &self.tx, max).offset_in(at as i64).await? {
             0 => Err(io::ErrorKind::UnexpectedEof.into()),
             n => Ok(n),
+        }
+    }
+
+    /// Sends some of the `left` bytes that are in the pipe, as soon as the
+    /// client takes any, and returns how many.
+    pub async fn drain(&mut self, left: usize, to: &TcpStream) -> io::Result<usize> {
+        match splice(&self.rx, to, left).await? {
+            0 => Err(io::ErrorKind::WriteZero.into()),
+            sent => Ok(sent),
         }
     }
 }

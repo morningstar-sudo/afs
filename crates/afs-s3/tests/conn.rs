@@ -315,3 +315,38 @@ fn pipelining_flood_does_not_starve_others() {
         assert!(took < Duration::from_secs(1), "waited {took:?}");
     });
 }
+
+#[test]
+fn slow_downloads_are_not_cut_off() {
+    let limits = Limits {
+        idle_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let data: Vec<u8> = (0..12_000_000u32).map(|i| (i / 7) as u8).collect();
+    on_both(10, limits, |r| {
+        let mut c = connect(r);
+        call(&mut c, "PUT", "/bkt", &[], b"");
+        assert_eq!(call(&mut c, "PUT", "/bkt/k", &[], &data).status, 200);
+
+        // Little room, so that the server cannot get rid of it all at once.
+        let c = connect(r);
+        rustix::net::sockopt::set_socket_recv_buffer_size(&c, 64 * 1024).unwrap();
+        let get = sign("GET", "/bkt/k", "", &hash(b""), &[], unix_now());
+        (&c).write_all(get.head.as_bytes()).unwrap();
+        let mut got = vec![];
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_millis(2500) {
+            let mut piece = [0; 20_000];
+            let n = (&c).read(&mut piece).unwrap();
+            assert!(n > 0, "cut off after {} bytes", got.len());
+            got.extend_from_slice(&piece[..n]);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let left = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        got.drain(..left);
+        let from = got.len();
+        got.resize(data.len(), 0);
+        (&c).read_exact(&mut got[from..]).unwrap();
+        assert!(got == data);
+    });
+}

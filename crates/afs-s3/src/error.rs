@@ -8,12 +8,14 @@ pub(crate) struct S3Error {
     pub status: u16,
     pub code: &'static str,
     pub message: &'static str,
+    /// The size of an object that has no such range.
+    pub size: Option<u64>,
 }
 
 macro_rules! errors {
     ($($name:ident = $status:literal $code:literal $message:literal;)*) => {
         impl S3Error {
-            $(pub const $name: S3Error = S3Error { status: $status, code: $code, message: $message };)*
+            $(pub const $name: S3Error = S3Error { status: $status, code: $code, message: $message, size: None };)*
         }
     };
 }
@@ -40,8 +42,17 @@ errors! {
     INVALID_ARGUMENT = 400 "InvalidArgument" "Invalid Argument";
     INVALID_TOKEN = 400 "InvalidArgument" "The continuation token provided is incorrect";
     INVALID_RANGE = 416 "InvalidRange" "The requested range is not satisfiable";
+    INVALID_PART_NUMBER = 416 "InvalidPartNumber" "The requested partnumber is not satisfiable";
+    INVALID_PART_NUMBER_ARGUMENT = 400 "InvalidArgument" "Part number must be an integer between 1 and 10000, inclusive";
+    RANGE_AND_PART = 400 "InvalidRequest" "Cannot specify both Range header and partNumber query parameter";
+    NO_SUCH_UPLOAD = 404 "NoSuchUpload" "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.";
+    INVALID_PART = 400 "InvalidPart" "One or more of the specified parts could not be found. The part may not have been uploaded, or the specified entity tag may not match the part's entity tag.";
+    INVALID_PART_ORDER = 400 "InvalidPartOrder" "The list of parts was not in ascending order. Parts must be ordered by part number.";
+    ENTITY_TOO_SMALL = 400 "EntityTooSmall" "Your proposed upload is smaller than the minimum allowed size";
+    INVALID_COPY_SOURCE = 400 "InvalidArgument" "Copy Source must mention the source bucket and key: sourcebucket/sourcekey";
+    COPY_TO_ITSELF = 400 "InvalidRequest" "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata.";
     INVALID_DIGEST = 400 "InvalidDigest" "The Content-MD5 or checksum value that you specified is not valid.";
-    INVALID_REQUEST_CHECKSUM = 400 "InvalidRequest" "Expecting a single x-amz-checksum- header or trailer.";
+    INVALID_REQUEST_CHECKSUM = 400 "InvalidRequest" "The checksum headers or trailers do not go together, or not with this request.";
     BAD_DIGEST = 400 "BadDigest" "The Content-MD5 or checksum value that you specified did not match what we received.";
     INCOMPLETE_BODY = 400 "IncompleteBody" "The request body is not of the announced length or form.";
     MISSING_CONTENT_LENGTH = 411 "MissingContentLength" "You must provide the Content-Length HTTP header.";
@@ -93,6 +104,7 @@ impl From<afs_store::Error> for S3Error {
             Error::Full => S3Error::DISK_FULL,
             Error::BucketExists => S3Error::BUCKET_EXISTS,
             Error::BucketNotEmpty => S3Error::BUCKET_NOT_EMPTY,
+            Error::NoSuchUpload => S3Error::NO_SUCH_UPLOAD,
             Error::NoSuchBucket => S3Error::NO_SUCH_BUCKET,
             Error::ConditionFailed => S3Error::PRECONDITION_FAILED,
             e => {

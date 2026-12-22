@@ -196,8 +196,6 @@ def test_unsupported_requests_are_refused(s3, bucket, error):
     put(s3, bucket, "k", b"old")
     where = {"Bucket": bucket, "Key": "k"}
     missing = (501, "NotImplemented")
-    assert error(s3.copy_object, CopySource=where, **where) == missing
-    assert error(s3.create_multipart_upload, **where) == missing
     assert error(s3.put_object_tagging, Tagging={"TagSet": []}, **where) == missing
     assert error(s3.get_object_acl, **where) == missing
     assert error(s3.put_object, ServerSideEncryption="AES256", **where) == missing

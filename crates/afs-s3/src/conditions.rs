@@ -29,6 +29,28 @@ pub(crate) fn matches(list: &str, etag: &str) -> bool {
 
 /// Decides about a GET or HEAD.
 pub(crate) fn check_read(req: &Request<'_>, meta: &ObjectMeta) -> Result<Verdict, S3Error> {
+    let names = [
+        "if-match",
+        "if-unmodified-since",
+        "if-none-match",
+        "if-modified-since",
+    ];
+    check(req, meta, names)
+}
+
+/// Decides about the source of a copy.
+pub(crate) fn check_source(req: &Request<'_>, meta: &ObjectMeta) -> Result<Verdict, S3Error> {
+    let names = [
+        "x-amz-copy-source-if-match",
+        "x-amz-copy-source-if-unmodified-since",
+        "x-amz-copy-source-if-none-match",
+        "x-amz-copy-source-if-modified-since",
+    ];
+    check(req, meta, names)
+}
+
+fn check(req: &Request<'_>, meta: &ObjectMeta, names: [&str; 4]) -> Result<Verdict, S3Error> {
+    let [matching, unmodified, none_matching, modified_since] = names;
     let etag = meta.etag.to_string();
     // A date that cannot be read is ignored, as the RFC says.
     let date = |name| -> Result<_, S3Error> {
@@ -36,18 +58,18 @@ pub(crate) fn check_read(req: &Request<'_>, meta: &ObjectMeta) -> Result<Verdict
             .header(name)?
             .and_then(|v| httpdate::parse_http_date(v).ok()))
     };
-    if let Some(list) = req.header("if-match")? {
+    if let Some(list) = req.header(matching)? {
         if !matches(list, &etag) {
             return Ok(Verdict::Failed);
         }
-    } else if date("if-unmodified-since")?.is_some_and(|t| modified(meta) > t) {
+    } else if date(unmodified)?.is_some_and(|t| modified(meta) > t) {
         return Ok(Verdict::Failed);
     }
-    if let Some(list) = req.header("if-none-match")? {
+    if let Some(list) = req.header(none_matching)? {
         if matches(list, &etag) {
             return Ok(Verdict::NotModified);
         }
-    } else if date("if-modified-since")?.is_some_and(|t| modified(meta) <= t) {
+    } else if date(modified_since)?.is_some_and(|t| modified(meta) <= t) {
         return Ok(Verdict::NotModified);
     }
     Ok(Verdict::Proceed)
@@ -98,6 +120,28 @@ pub(crate) fn range(req: &Request<'_>, meta: &ObjectMeta) -> Result<Option<(u64,
         }
     }
     parse_range(range, meta.size)
+}
+
+/// A range that has to be given in full and to be there, as start and length.
+pub(crate) fn exact_range(range: &str, size: u64) -> Result<(u64, u64), S3Error> {
+    let number = |s: &str| s.parse::<u64>().ok();
+    let range = range.strip_prefix("bytes=").and_then(|r| r.split_once('-'));
+    match range.and_then(|(first, last)| Some((number(first)?, number(last)?))) {
+        Some((first, last)) if first <= last && last < size => Ok((first, last - first + 1)),
+        Some((first, last)) if first <= last => Err(S3Error::INVALID_RANGE),
+        _ => Err(S3Error::INVALID_ARGUMENT),
+    }
+}
+
+/// A part of an object by its number, as start and length.
+pub(crate) fn part(number: &str, meta: &ObjectMeta) -> Result<(u64, u64), S3Error> {
+    let number = number.parse::<usize>().ok().filter(|n| *n > 0);
+    let at = number.ok_or(S3Error::INVALID_ARGUMENT)? - 1;
+    match meta.parts.get(at) {
+        Some(size) => Ok((meta.parts[..at].iter().sum(), *size)),
+        None if meta.parts.is_empty() && at == 0 => Ok((0, meta.size)),
+        None => Err(S3Error::INVALID_PART_NUMBER),
+    }
 }
 
 fn parse_range(range: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {

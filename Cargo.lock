@@ -65,6 +65,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "quick-xml",
+ "rustix",
  "tempfile",
 ]
 

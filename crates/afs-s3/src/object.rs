@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use afs_store::{ETag, NewMeta, ObjectMeta};
+use afs_store::{ETag, NewMeta, Object, ObjectMeta, Upload};
 
 use crate::body::Body;
 use crate::checksum::{self, Digests, Verified};
@@ -11,9 +11,10 @@ use crate::error::S3Error;
 use crate::request::{Request, text};
 use crate::{Content, ETagMode, Response, Worker};
 
-const MAX_PUT: u64 = 5 << 30;
+/// This much is too much: 5 GiB are allowed.
+const MAX_PUT: u64 = (5 << 30) + 1;
 const MAX_USER_METADATA: usize = 2048;
-const BUFFER: u64 = 256 * 1024;
+pub(crate) const BUFFER: u64 = 256 * 1024;
 /// Uploads with a buffer of their own at the same time, on one worker.
 const MAX_UPLOADS: usize = 512;
 
@@ -22,21 +23,18 @@ const SUBRESOURCES: &[&str] = &[
     "acl",
     "attributes",
     "legal-hold",
-    "partNumber",
     "renameObject",
     "restore",
     "retention",
     "select",
     "tagging",
     "torrent",
-    "uploadId",
-    "uploads",
 ];
 
 /// Requests with these ask for more than we can do. Doing the rest would
 /// break a promise, such as encryption.
 const UNSUPPORTED: &[&str] = &[
-    "x-amz-copy-source",
+    "x-amz-copy-source-server-side-encryption-customer-algorithm",
     "x-amz-object-lock-legal-hold",
     "x-amz-object-lock-mode",
     "x-amz-object-lock-retain-until-date",
@@ -75,7 +73,25 @@ impl Worker {
         {
             return Err(S3Error::NOT_IMPLEMENTED);
         }
+        if req.query("uploads").is_some() {
+            return match req.method {
+                "POST" => self.create_upload(req).await,
+                _ => Err(S3Error::METHOD_NOT_ALLOWED),
+            };
+        }
+        if req.query("uploadId").is_some() {
+            return match req.method {
+                "PUT" => self.put_part(req, body).await,
+                "POST" => self.complete_upload(req, body).await,
+                "DELETE" => self.abort_upload(req).await,
+                "GET" => self.list_parts(req).await,
+                _ => Err(S3Error::METHOD_NOT_ALLOWED),
+            };
+        }
         match req.method {
+            // Not a whole object, so it must not become one.
+            "PUT" if req.query("partNumber").is_some() => Err(S3Error::INVALID_ARGUMENT),
+            "PUT" if req.header("x-amz-copy-source")?.is_some() => self.copy_object(req).await,
             "PUT" => self.put_object(req, body).await,
             "GET" | "HEAD" => self.get_object(req).await,
             "DELETE" => {
@@ -103,40 +119,20 @@ impl Worker {
         body: &mut Body<'_>,
     ) -> Result<Response, S3Error> {
         let bucket = self.bucket(req)?;
-        let size = body.len().ok_or(S3Error::MISSING_CONTENT_LENGTH)?;
-        if size > MAX_PUT {
-            return Err(S3Error::BODY_TOO_LARGE);
-        }
+        let size = body_size(body)?;
         let headers = stored_headers(req)?;
         let conditions = WriteConditions::new(req)?;
-        let mut digests = Digests::new(req, self.service.etag == ETagMode::Md5)?;
-
-        if self.uploads.get() >= MAX_UPLOADS {
-            return Err(S3Error::SLOW_DOWN);
-        }
-        self.uploads.set(self.uploads.get() + 1);
-        let _slot = UploadSlot(&self.uploads);
-        let mut upload = self.store.upload(size).await?;
-        let mut buf = Vec::with_capacity(size.clamp(1, BUFFER) as usize);
-        loop {
-            buf = body.read(buf).await?;
-            if buf.is_empty() {
-                break;
-            }
-            digests.update(&buf);
-            buf = upload.write(buf).await?;
-        }
-        drop(buf);
-        let Verified { md5, checksum } = digests.finish(body)?;
-
+        let digests = Digests::new(req, self.service.etag == ETagMode::Md5)?;
+        let upload = self.store.upload(size).await?;
+        let (upload, verified) = self
+            .receive(Source::Body(body), size, digests, upload)
+            .await?;
         let meta = NewMeta {
             modified_ms: req.now,
-            etag: match md5 {
-                Some(hash) if self.service.etag == ETagMode::Md5 => ETag { hash, parts: 0 },
-                _ => fast_etag(size, &checksum.value),
-            },
-            checksum: Some(checksum),
+            etag: etag_of(size, &verified),
+            checksum: Some(verified.checksum),
             headers,
+            parts: Vec::new(),
         };
         let mut refused = S3Error::PRECONDITION_FAILED;
         let check =
@@ -147,8 +143,46 @@ impl Worker {
             Err(afs_store::Error::ConditionFailed) => return Err(refused),
             done => done?,
         };
-        let response = Response::empty(200).with("etag", format!("\"{}\"", meta.etag));
+        let response = Response::empty(200).with("etag", quoted(meta.etag));
         Ok(with_checksum(response, &meta))
+    }
+
+    /// Stores content, and checks it on the way.
+    pub(crate) async fn receive(
+        &self,
+        mut source: Source<'_, '_>,
+        size: u64,
+        mut digests: Digests,
+        mut upload: Upload,
+    ) -> Result<(Upload, Verified), S3Error> {
+        if self.uploads.get() >= MAX_UPLOADS {
+            return Err(S3Error::SLOW_DOWN);
+        }
+        self.uploads.set(self.uploads.get() + 1);
+        let _slot = UploadSlot(&self.uploads);
+        let mut buf = Vec::with_capacity(size.clamp(1, BUFFER) as usize);
+        loop {
+            buf = match &mut source {
+                Source::Body(body) => body.read(buf).await?,
+                Source::Object { object, at, end } => {
+                    let n = (*end - *at).min(BUFFER);
+                    buf.clear();
+                    let read = object.read(*at, n as usize, buf).await?;
+                    *at += n;
+                    read
+                }
+            };
+            if buf.is_empty() {
+                break;
+            }
+            digests.update(&buf);
+            buf = upload.write(buf).await?;
+        }
+        let verified = digests.finish(match &source {
+            Source::Body(body) => Some(body),
+            Source::Object { .. } => None,
+        })?;
+        Ok((upload, verified))
     }
 
     async fn get_object(&self, req: &Request<'_>) -> Result<Response, S3Error> {
@@ -163,7 +197,7 @@ impl Worker {
         }
         let modified = httpdate::fmt_http_date(conditions::modified(meta));
         let mut response = Response::empty(200)
-            .with("etag", format!("\"{}\"", meta.etag))
+            .with("etag", quoted(meta.etag))
             .with("last-modified", modified);
         if verdict == Verdict::NotModified {
             response.status = 304;
@@ -175,7 +209,19 @@ impl Worker {
             return Ok(response);
         }
 
-        let range = conditions::range(req, meta)?;
+        let range = match (req.query("partNumber"), req.header("range")?) {
+            (Some(_), Some(_)) => return Err(S3Error::RANGE_AND_PART),
+            (Some(number), None) => {
+                if !meta.parts.is_empty() {
+                    response = response.with("x-amz-mp-parts-count", meta.parts.len().to_string());
+                }
+                Some(conditions::part(number, meta)?)
+            }
+            _ => conditions::range(req, meta).map_err(|e| S3Error {
+                size: Some(meta.size),
+                ..e
+            })?,
+        };
         response = response.with("accept-ranges", "bytes");
         let overrides = response_overrides(req)?;
         for (name, value) in &meta.headers {
@@ -194,6 +240,8 @@ impl Worker {
                 }
                 (0, meta.size)
             }
+            // There is no way to write this range.
+            Some((start, 0)) => (start, 0),
             Some((start, len)) => {
                 response.status = 206;
                 let range = format!("bytes {start}-{}/{}", start + len - 1, meta.size);
@@ -203,6 +251,34 @@ impl Worker {
         };
         response.content = Content::Object { object, start, len };
         Ok(response)
+    }
+}
+
+/// Where content comes from.
+pub(crate) enum Source<'a, 'b> {
+    Body(&'a mut Body<'b>),
+    Object {
+        object: &'a Object,
+        at: u64,
+        end: u64,
+    },
+}
+
+pub(crate) fn body_size(body: &Body<'_>) -> Result<u64, S3Error> {
+    match body.len().ok_or(S3Error::MISSING_CONTENT_LENGTH)? {
+        MAX_PUT.. => Err(S3Error::BODY_TOO_LARGE),
+        size => Ok(size),
+    }
+}
+
+pub(crate) fn quoted(etag: ETag) -> String {
+    format!("\"{etag}\"")
+}
+
+pub(crate) fn etag_of(size: u64, verified: &Verified) -> ETag {
+    match verified.md5 {
+        Some(hash) if verified.md5_is_etag => ETag { hash, parts: 0 },
+        _ => fast_etag(size, &verified.checksum.value),
     }
 }
 
@@ -218,16 +294,17 @@ fn fast_etag(size: u64, checksum: &[u8]) -> ETag {
 }
 
 fn with_checksum(response: Response, meta: &ObjectMeta) -> Response {
-    match meta.checksum.as_ref().and_then(checksum::to_header) {
-        Some((name, value)) => response
+    let header = |c| Some((c, checksum::to_header(c)?));
+    match meta.checksum.as_ref().and_then(header) {
+        Some((c, (name, value))) => response
             .with(name, value)
-            .with("x-amz-checksum-type", "FULL_OBJECT"),
+            .with("x-amz-checksum-type", checksum::type_name(c)),
         None => response,
     }
 }
 
 /// Collects the headers to keep with an object.
-fn stored_headers(req: &Request<'_>) -> Result<Vec<(String, String)>, S3Error> {
+pub(crate) fn stored_headers(req: &Request<'_>) -> Result<Vec<(String, String)>, S3Error> {
     let mut found: Vec<(String, String)> = Vec::new();
     let mut metadata = 0;
     for (name, value) in req.head.headers() {
