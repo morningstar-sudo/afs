@@ -47,6 +47,7 @@ fn store_options(config: &Config) -> Options {
         workers: config.workers,
         sync: config.sync,
         meta_cache: config.meta_cache,
+        segment_size: config.segment_size,
         ..Options::new(&config.data)
     }
 }

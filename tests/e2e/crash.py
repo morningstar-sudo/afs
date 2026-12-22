@@ -61,21 +61,40 @@ class Writer:
         while not stop.is_set():
             key = self.random.choice(list(self.possible))
             self.count += 1
-            value = None
-            if self.random.random() < 0.8:
-                value = (f"{self.number}-{self.count}", self.random.choice(SIZES))
+            value, write = self.choose(s3, key)
             self.possible[key] = self.possible[key] | {value}
             try:
-                if value is None:
-                    s3.delete_object(Bucket=BUCKET, Key=key)
-                else:
-                    s3.put_object(Bucket=BUCKET, Key=key, Body=content(*value))
+                write()
             except Exception:
                 if not stop.wait(0.01):
                     continue
                 return
             self.possible[key] = {value}
             self.confirmed += 1
+
+    def choose(self, s3, key):
+        """Returns what will be at the key, and what brings it there."""
+        where = {"Bucket": BUCKET, "Key": key}
+        kind = self.random.random()
+        if kind < 0.2:
+            return None, lambda: s3.delete_object(**where)
+        source = self.random.choice(list(self.possible))
+        known = list(self.possible[source])
+        if kind < 0.35 and source != key and len(known) == 1 and known[0]:
+            copy = {"Bucket": BUCKET, "Key": source}
+            return known[0], lambda: s3.copy_object(CopySource=copy, **where)
+        value = (f"{self.number}-{self.count}", self.random.choice(SIZES))
+        if kind < 0.5:
+            return value, lambda: self.multipart(s3, where, content(*value))
+        return value, lambda: s3.put_object(Body=content(*value), **where)
+
+    def multipart(self, s3, where, data):
+        upload = {**where, "UploadId": s3.create_multipart_upload(**where)["UploadId"]}
+        for body in [b"to be replaced", data]:
+            etag = s3.upload_part(PartNumber=3, Body=body, **upload)["ETag"]
+        s3.upload_part(PartNumber=4, Body=b"left out", **upload)
+        parts = {"Parts": [{"PartNumber": 3, "ETag": etag}]}
+        s3.complete_multipart_upload(MultipartUpload=parts, **upload)
 
     def check(self, s3):
         for key, possible in self.possible.items():
@@ -123,6 +142,13 @@ def main():
     compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "60")
     check_all(s3, writers)
     print("index rebuilt")
+    # Uploads that were cut short, and nothing else.
+    for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=BUCKET):
+        for upload in page.get("Uploads", []):
+            where = {"Bucket": BUCKET, "Key": upload["Key"], "UploadId": upload["UploadId"]}
+            s3.list_parts(**where)
+            s3.abort_multipart_upload(**where)
+    check_all(s3, writers)
 
 
 main()

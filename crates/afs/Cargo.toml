@@ -11,3 +11,7 @@ afs-io = { path = "../afs-io" }
 afs-s3 = { path = "../afs-s3" }
 afs-store = { path = "../afs-store" }
 signal-hook = "0.3"
+
+[dev-dependencies]
+afs-hash = { path = "../afs-hash" }
+tempfile = "3.27"

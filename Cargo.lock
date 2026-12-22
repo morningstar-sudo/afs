@@ -7,10 +7,12 @@ name = "afs"
 version = "0.1.0"
 dependencies = [
  "afs-auth",
+ "afs-hash",
  "afs-io",
  "afs-s3",
  "afs-store",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

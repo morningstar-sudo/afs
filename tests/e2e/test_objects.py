@@ -198,6 +198,10 @@ def test_unsupported_requests_are_refused(s3, bucket, error):
     missing = (501, "NotImplemented")
     assert error(s3.put_object_tagging, Tagging={"TagSet": []}, **where) == missing
     assert error(s3.get_object_acl, **where) == missing
+    # The AWS CLI asks for them when it copies. There just are none.
+    assert s3.get_object_tagging(**where)["TagSet"] == []
+    none = {**where, "Key": "none"}
+    assert error(s3.get_object_tagging, **none) == (404, "NoSuchKey")
     assert error(s3.put_object, ServerSideEncryption="AES256", **where) == missing
     assert get(s3, bucket, "k") == b"old"
 

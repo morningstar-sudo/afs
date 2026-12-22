@@ -13,6 +13,7 @@ services:
       AFS_WORKERS: ${AFS_WORKERS:-}
       AFS_IO: ${AFS_IO:-auto}
       AFS_META_CACHE: ${AFS_META_CACHE:-}
+      AFS_SEGMENT_SIZE: ${AFS_SEGMENT_SIZE:-}
       AFS_SYNC: ${AFS_SYNC:-always}
       AFS_ETAG: ${AFS_ETAG:-md5}
       AFS_DOMAIN: ${AFS_DOMAIN:-}

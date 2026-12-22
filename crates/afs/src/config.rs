@@ -17,6 +17,8 @@ pub struct Config {
     pub data: PathBuf,
     /// Bytes of memory for the cache of the index.
     pub meta_cache: usize,
+    /// Bytes in each file of the log.
+    pub segment_size: u32,
     /// Wait for the disk before a write counts as done.
     pub sync: bool,
     pub etag: ETagMode,
@@ -35,6 +37,7 @@ impl fmt::Debug for Config {
             .field("io", &self.io)
             .field("data", &self.data)
             .field("meta_cache", &self.meta_cache)
+            .field("segment_size", &self.segment_size)
             .field("sync", &self.sync)
             .field("etag", &self.etag)
             .field("domain", &self.domain)
@@ -92,6 +95,13 @@ impl Config {
                 None => 512 << 20,
                 Some(v) => parse_size(&v)
                     .ok_or_else(|| invalid("AFS_META_CACHE", &v, "a size like 512MiB or 2GiB"))?,
+            },
+            segment_size: match optional("AFS_SEGMENT_SIZE") {
+                None => 256 << 20,
+                Some(v) => parse_size(&v)
+                    .filter(|n| (1 << 20..=1 << 30).contains(n))
+                    .and_then(|n| n.try_into().ok())
+                    .ok_or_else(|| invalid("AFS_SEGMENT_SIZE", &v, "a size from 1MiB to 1GiB"))?,
             },
             sync: match optional("AFS_SYNC").as_deref() {
                 None | Some("always") => true,
@@ -160,6 +170,7 @@ mod tests {
         assert!(matches!(c.io, IoMode::Auto));
         assert_eq!(c.data, PathBuf::from("/data"));
         assert_eq!(c.meta_cache, 512 << 20);
+        assert_eq!(c.segment_size, 256 << 20);
         assert!(c.sync && c.etag == ETagMode::Md5 && c.domain.is_none());
     }
 
@@ -189,6 +200,8 @@ mod tests {
             ("AFS_IO", "kqueue"),
             ("AFS_META_CACHE", "12 parsecs"),
             ("AFS_META_CACHE", "MiB"),
+            ("AFS_SEGMENT_SIZE", "1000KiB"),
+            ("AFS_SEGMENT_SIZE", "2GiB"),
             ("AFS_SYNC", "maybe"),
             ("AFS_ETAG", "sha1"),
         ] {

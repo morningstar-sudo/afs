@@ -9,6 +9,7 @@ use crate::checksum::{self, Digests, Verified};
 use crate::conditions::{self, Verdict, WriteConditions};
 use crate::error::S3Error;
 use crate::request::{Request, text};
+use crate::xml::Xml;
 use crate::{Content, ETagMode, Response, Worker};
 
 /// This much is too much: 5 GiB are allowed.
@@ -67,6 +68,15 @@ impl Worker {
         req: &Request<'_>,
         body: &mut Body<'_>,
     ) -> Result<Response, S3Error> {
+        if req.method == "GET" && req.query("tagging").is_some() {
+            let bucket = self.bucket(req)?;
+            let found = self.store.head(&bucket, req.key.as_bytes()).await?;
+            found.ok_or(S3Error::NO_SUCH_KEY)?;
+            let mut xml = Xml::new("Tagging");
+            xml.open("TagSet");
+            xml.close("TagSet");
+            return Ok(Response::xml(xml.finish()));
+        }
         if req.query_names().any(|n| SUBRESOURCES.contains(&n))
             || req.query("versionId").is_some_and(|v| v != "null")
             || UNSUPPORTED.iter().any(|h| req.head.header(h).is_some())
