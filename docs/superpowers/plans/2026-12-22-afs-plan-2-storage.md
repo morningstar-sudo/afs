@@ -184,3 +184,14 @@ Các tham số query chọn chức năng chưa có (`uploads`, `uploadId`, `acl`
 - `aws s3 cp`, `ls`, `rm` chạy được với file dưới ngưỡng multipart (8 MB). File lớn hơn cần plan 3.
 - Test sập pass 10 vòng; mọi test pass trên cả hai backend ở WSL và GitHub Actions.
 - Tám việc chuyển từ plan 1 đã xử lý xong.
+
+## Việc chuyển sang plan 3
+
+1. Tăng tốc PUT nhỏ: thử segment ghi sẵn số 0 hoặc dùng lại segment cũ, để mỗi `fdatasync` không phải cập nhật extent. Đo trên NVMe thật.
+2. Tạo sẵn segment kế tiếp. Hiện nó được tạo ngay trong một lần commit, làm tăng độ trễ đuôi.
+3. Client tải chậm hơn khoảng 17 KB/s bị ngắt, vì hạn 60 giây tính cho cả 1 MiB trong pipe.
+4. Hết đĩa lúc tạo segment thì tiến trình thoát. Chỉ có thể gặp trên đĩa nhỏ.
+5. `GET ?partNumber=1` nên trả cả object thay vì 501.
+6. Response 416 thiếu `Content-Range: bytes */size`.
+7. Upload bị hủy đúng lúc `linkat` có thể để lại một file thừa tới lần khởi động sau.
+8. Tự động hóa việc kiểm tra thứ tự sync bằng `strace`.
