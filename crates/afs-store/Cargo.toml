@@ -1,0 +1,18 @@
+[package]
+name = "afs-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+afs-hash = { path = "../afs-hash" }
+afs-io = { path = "../afs-io" }
+arc-swap = "1.9"
+event-listener = "5.4"
+rocksdb = { version = "0.25.0", default-features = false, features = ["lz4", "bindgen-runtime"] }
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3.27"

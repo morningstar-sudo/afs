@@ -24,14 +24,14 @@ use event_listener::{Event, Listener};
 use futures_lite::future::or;
 
 pub use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut};
-pub use compio::fs::File;
+pub use compio::fs::{File, OpenOptions};
 pub use compio::io::{
     AsyncRead, AsyncReadAt, AsyncReadAtExt, AsyncReadExt, AsyncWrite, AsyncWriteAt,
     AsyncWriteAtExt, AsyncWriteExt,
 };
 pub use compio::net::TcpStream;
 pub use compio::runtime::{spawn, spawn_blocking};
-pub use compio::time::timeout_at;
+pub use compio::time::{sleep, timeout_at};
 
 const BACKLOG: i32 = 1024;
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
@@ -434,4 +434,9 @@ impl Drop for Place {
             self.0.empty.notify(usize::MAX);
         }
     }
+}
+
+/// Runs one future on a runtime of its own. For tools and tests.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    Runtime::new().expect("a runtime").block_on(future)
 }
