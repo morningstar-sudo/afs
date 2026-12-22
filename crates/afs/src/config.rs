@@ -7,7 +7,6 @@ use afs_io::IoMode;
 
 pub struct Config {
     pub access_key: String,
-    #[allow(dead_code)] // read by the server from Task 8 on
     pub secret_key: String,
     pub addr: SocketAddr,
     pub region: String,
@@ -40,6 +39,8 @@ impl fmt::Display for ConfigError {
         write!(f, "{}: {}", self.var, self.reason)
     }
 }
+
+impl std::error::Error for ConfigError {}
 
 impl Config {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
@@ -74,7 +75,7 @@ impl Config {
     }
 }
 
-fn parse_addr(value: Option<String>) -> Result<SocketAddr, ConfigError> {
+pub fn parse_addr(value: Option<String>) -> Result<SocketAddr, ConfigError> {
     let v = value.unwrap_or_else(|| "0.0.0.0:9000".into());
     v.parse()
         .map_err(|_| invalid("AFS_ADDR", &v, "an address like 0.0.0.0:9000"))

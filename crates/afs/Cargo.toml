@@ -6,4 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+afs-auth = { path = "../afs-auth" }
 afs-io = { path = "../afs-io" }
+afs-s3 = { path = "../afs-s3" }
+signal-hook = "0.3"

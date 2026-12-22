@@ -1,0 +1,5 @@
+# Docker's own seccomp profile, which blocks io_uring.
+services:
+  afs:
+    security_opt: !override
+      - no-new-privileges:true

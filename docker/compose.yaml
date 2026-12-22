@@ -1,0 +1,28 @@
+name: afs
+services:
+  afs:
+    image: afs:dev
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    environment:
+      AFS_ACCESS_KEY: ${AFS_ACCESS_KEY:?set AFS_ACCESS_KEY}
+      AFS_SECRET_KEY: ${AFS_SECRET_KEY:?set AFS_SECRET_KEY}
+      AFS_ADDR: ${AFS_ADDR:-0.0.0.0:9000}
+      AFS_REGION: ${AFS_REGION:-us-east-1}
+      AFS_WORKERS: ${AFS_WORKERS:-}
+      AFS_IO: ${AFS_IO:-auto}
+    # Host networking avoids the cost of NAT.
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      # Docker's default profile plus io_uring. See README.md.
+      - seccomp=seccomp.json
+    ulimits:
+      # io_uring locks its buffers in memory.
+      memlock: -1
+      nofile: 1048576
+    stop_grace_period: 15s
+    restart: unless-stopped
