@@ -1,8 +1,12 @@
 //! Hash functions and the small helpers around them.
 
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use subtle::ConstantTimeEq;
+
+mod stream;
+
+pub use stream::{Crc, CrcKind, Md5, Sha1, Sha256, crc32c};
 
 /// SHA-256 of the empty string.
 pub const EMPTY_SHA256: [u8; 32] = [
@@ -11,11 +15,11 @@ pub const EMPTY_SHA256: [u8; 32] = [
 ];
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    Sha256::digest(data).into()
+    sha2::Sha256::digest(data).into()
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes keys of any length");
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes keys of any length");
     mac.update(data);
     mac.finalize().into_bytes().into()
 }

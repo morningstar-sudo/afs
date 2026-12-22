@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod canonical;
+mod chunk;
 mod date;
 
 use std::borrow::Cow;
@@ -11,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use afs_hash::{ct_eq, unhex};
 use afs_http::{Head, percent_decode, query_pairs};
 use canonical::ALGORITHM;
+
+pub use chunk::ChunkVerifier;
 
 const MAX_SKEW_SECS: i64 = 15 * 60;
 const MAX_EXPIRES_SECS: i64 = 7 * 24 * 3600;
