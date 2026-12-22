@@ -7,6 +7,14 @@ name = "afs"
 version = "0.1.0"
 
 [[package]]
+name = "afs-auth"
+version = "0.1.0"
+dependencies = [
+ "afs-hash",
+ "afs-http",
+]
+
+[[package]]
 name = "afs-hash"
 version = "0.1.0"
 dependencies = [

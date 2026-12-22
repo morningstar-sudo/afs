@@ -1,0 +1,10 @@
+[package]
+name = "afs-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+afs-hash = { path = "../afs-hash" }
+afs-http = { path = "../afs-http" }

@@ -1,0 +1,228 @@
+//! AWS Signature Version 4 verification. Does no I/O and reads no clock.
+#![forbid(unsafe_code)]
+
+mod canonical;
+mod date;
+
+use std::borrow::Cow;
+use std::sync::{PoisonError, RwLock};
+
+use afs_hash::{ct_eq, unhex};
+use afs_http::Head;
+use canonical::ALGORITHM;
+
+const MAX_SKEW_SECS: i64 = 15 * 60;
+
+/// How the client declared the request body in `x-amz-content-sha256`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Payload {
+    Sha256([u8; 32]),
+    Unsigned,
+    StreamingSigned,
+    StreamingSignedTrailer,
+    StreamingUnsignedTrailer,
+}
+
+/// What a verified request proved, and what chunk signatures build on.
+pub struct AuthContext {
+    pub payload: Payload,
+    pub signature: [u8; 32],
+    pub signing_key: [u8; 32],
+    pub amz_date: String,
+    pub scope: String,
+}
+
+/// Leaves out the signing key and the signature.
+impl std::fmt::Debug for AuthContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthContext")
+            .field("payload", &self.payload)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthError {
+    Missing,
+    UnsupportedV2,
+    MalformedHeader,
+    MalformedQuery,
+    UnknownKey,
+    Mismatch,
+    Skewed,
+    Expired,
+    UnsignedHeader,
+    BadContentSha256,
+}
+
+pub struct Verifier {
+    access_key: String,
+    secret_key: String,
+    region: String,
+    /// Signing key of the newest date seen. It changes once a day.
+    key_cache: RwLock<(String, [u8; 32])>,
+}
+
+/// The parts of a signature, wherever the client put them.
+struct Claim<'a> {
+    credential: Cow<'a, str>,
+    signed: Cow<'a, str>,
+    signature: [u8; 32],
+    amz_date: Cow<'a, str>,
+    malformed: AuthError,
+}
+
+impl Verifier {
+    pub fn new(access_key: String, secret_key: String, region: String) -> Self {
+        Verifier {
+            access_key,
+            secret_key,
+            region,
+            key_cache: RwLock::default(),
+        }
+    }
+
+    /// Checks the signature of a request. `now` is in seconds since 1970.
+    pub fn verify(&self, head: &Head<'_>, now: i64) -> Result<AuthContext, AuthError> {
+        let authorization = head.header("authorization").ok_or(AuthError::Missing)?;
+        let claim = header_claim(head, authorization)?;
+        let signed_at = self.check_credential(&claim)?;
+        if (now - signed_at).abs() > MAX_SKEW_SECS {
+            return Err(AuthError::Skewed);
+        }
+        let payload = head
+            .header("x-amz-content-sha256")
+            .ok_or(AuthError::BadContentSha256)?;
+        self.check_signature(head, claim, payload)
+    }
+
+    /// Checks key, date and scope, and returns the time of signing.
+    fn check_credential(&self, claim: &Claim<'_>) -> Result<i64, AuthError> {
+        let signed_at = date::parse_amz_date(&claim.amz_date).ok_or(claim.malformed)?;
+        // The access key comes first and could itself contain a slash.
+        let mut parts = claim.credential.rsplitn(5, '/');
+        let (Some(end), Some(service), Some(region), Some(day), Some(key)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(claim.malformed);
+        };
+        if key != self.access_key {
+            return Err(AuthError::UnknownKey);
+        }
+        if end != "aws4_request"
+            || service != "s3"
+            || region != self.region
+            || day != &claim.amz_date[..8]
+        {
+            return Err(claim.malformed);
+        }
+        Ok(signed_at)
+    }
+
+    fn check_signature(
+        &self,
+        head: &Head<'_>,
+        claim: Claim<'_>,
+        payload: &[u8],
+    ) -> Result<AuthContext, AuthError> {
+        let is_signed = |name: &str| {
+            claim
+                .signed
+                .split(';')
+                .any(|s| s.eq_ignore_ascii_case(name))
+        };
+        let must_sign = |name: &str| {
+            name.eq_ignore_ascii_case("host")
+                || name
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("x-amz-"))
+        };
+        if head.headers().any(|(n, _)| must_sign(n) && !is_signed(n)) {
+            return Err(AuthError::UnsignedHeader);
+        }
+        let kind = parse_payload(payload).ok_or(AuthError::BadContentSha256)?;
+
+        let request =
+            canonical::request_hash(head, &claim.signed, payload).ok_or(AuthError::Mismatch)?;
+        let day = &claim.amz_date[..8];
+        let scope = format!("{day}/{}/s3/aws4_request", self.region);
+        let signing_key = self.signing_key(day);
+        let want = canonical::signature(&signing_key, &claim.amz_date, &scope, &request);
+        if !ct_eq(&want, &claim.signature) {
+            return Err(AuthError::Mismatch);
+        }
+        Ok(AuthContext {
+            payload: kind,
+            signature: want,
+            signing_key,
+            amz_date: claim.amz_date.into_owned(),
+            scope,
+        })
+    }
+
+    fn signing_key(&self, day: &str) -> [u8; 32] {
+        {
+            let cache = self
+                .key_cache
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.0 == day {
+                return cache.1;
+            }
+        }
+        let key = canonical::signing_key(&self.secret_key, day, &self.region);
+        let mut cache = self
+            .key_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Old presigned URLs must not push out the key of the current day.
+        if *day > *cache.0 {
+            *cache = (day.to_owned(), key);
+        }
+        key
+    }
+}
+
+fn header_claim<'a>(head: &Head<'a>, authorization: &'a [u8]) -> Result<Claim<'a>, AuthError> {
+    let bad = AuthError::MalformedHeader;
+    let text = str::from_utf8(authorization).map_err(|_| bad)?;
+    let (scheme, fields) = text.split_once(' ').ok_or(bad)?;
+    match scheme {
+        ALGORITHM => {}
+        "AWS" => return Err(AuthError::UnsupportedV2),
+        _ => return Err(bad),
+    }
+    let (mut credential, mut signed, mut signature) = (None, None, None);
+    for field in fields.split(',') {
+        let (name, value) = field.trim().split_once('=').ok_or(bad)?;
+        match name {
+            "Credential" => credential = Some(value),
+            "SignedHeaders" => signed = Some(value),
+            "Signature" => signature = Some(value),
+            _ => return Err(bad),
+        }
+    }
+    let amz_date = head.header("x-amz-date").ok_or(bad)?;
+    Ok(Claim {
+        credential: credential.ok_or(bad)?.into(),
+        signed: signed.ok_or(bad)?.into(),
+        signature: signature.and_then(|s| unhex(s.as_bytes())).ok_or(bad)?,
+        amz_date: str::from_utf8(amz_date).map_err(|_| bad)?.into(),
+        malformed: bad,
+    })
+}
+
+fn parse_payload(value: &[u8]) -> Option<Payload> {
+    Some(match value {
+        b"UNSIGNED-PAYLOAD" => Payload::Unsigned,
+        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => Payload::StreamingSigned,
+        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Payload::StreamingSignedTrailer,
+        b"STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Payload::StreamingUnsignedTrailer,
+        _ => Payload::Sha256(unhex(value)?),
+    })
+}
