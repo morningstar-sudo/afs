@@ -3,6 +3,8 @@
 
 mod blob;
 mod clean;
+#[cfg(fuzzing)]
+pub mod fuzz;
 mod index;
 mod locks;
 mod log;

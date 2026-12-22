@@ -8,6 +8,8 @@ mod conditions;
 mod conn;
 mod copy;
 mod error;
+#[cfg(fuzzing)]
+pub mod fuzz;
 mod hashing;
 mod list;
 mod multipart;

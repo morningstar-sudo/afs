@@ -1,0 +1,56 @@
+[package]
+name = "afs-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+afs-auth = { path = "../crates/afs-auth" }
+afs-http = { path = "../crates/afs-http" }
+afs-s3 = { path = "../crates/afs-s3" }
+afs-store = { path = "../crates/afs-store" }
+libfuzzer-sys = "0.4"
+
+# Apart from the server's workspace, as it needs special compiler flags.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "head"
+path = "fuzz_targets/head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chunk"
+path = "fuzz_targets/chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "uri"
+path = "fuzz_targets/uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xml"
+path = "fuzz_targets/xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record"
+path = "fuzz_targets/record.rs"
+test = false
+doc = false
+bench = false

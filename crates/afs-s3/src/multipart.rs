@@ -23,7 +23,7 @@ const MAX_XML: usize = 8 << 20;
 
 /// A part as the client names it to complete an upload.
 #[derive(Debug, Default, PartialEq)]
-struct Wanted {
+pub(crate) struct Wanted {
     number: u16,
     etag: String,
     /// Algorithm and value.
@@ -490,7 +490,7 @@ fn parse_etag(text: &str) -> Option<ETag> {
     Some(ETag { hash, parts })
 }
 
-fn parse_complete(text: &[u8]) -> Option<Vec<Wanted>> {
+pub(crate) fn parse_complete(text: &[u8]) -> Option<Vec<Wanted>> {
     let mut found = Vec::new();
     let mut part = Wanted::default();
     xml::read(text, "CompleteMultipartUpload", |path, text| {

@@ -9,12 +9,11 @@ The format of the data on disk may still change. The design is in
 
 What works: buckets, PutObject (all checksum algorithms and signed, unsigned
 and streamed bodies, conditional writes), GetObject and HeadObject (ranges,
-conditions, presigned URLs), DeleteObject(s), ListObjects and ListObjectsV2.
+conditions, presigned URLs), CopyObject, multipart uploads (also from parts of
+other objects), DeleteObject(s), ListObjects and ListObjectsV2.
 
-What does not yet: multipart uploads and copies, so clients that split large
-files (the AWS CLI does from 8 MB on) can only store small ones. No versioning,
-tags, ACLs, policies or encryption either. Such requests get `NotImplemented`.
-The space of small objects that were replaced or deleted is not reused yet.
+What does not: versioning, tags, ACLs, policies and encryption. Such requests
+get `NotImplemented`. Uploads that nobody completes stay until they are aborted.
 
 ## Run
 
@@ -38,15 +37,17 @@ plain HTTP; put a TLS proxy in front of it on any network you do not trust.
 | `AFS_IO` | `auto` | `auto`, `uring` or `epoll` |
 | `AFS_DATA` | `/data` | Data directory, on ext4 or XFS |
 | `AFS_META_CACHE` | `512MiB` | Memory for the cache of the index |
+| `AFS_SEGMENT_SIZE` | `256MiB` | Size of one log file. The log takes up to a few of them more than the data in it |
 | `AFS_SYNC` | `always` | `none` does not wait for the disk: fast, but a power failure can lose or damage recent writes |
-| `AFS_ETAG` | `md5` | `fast` makes ETags from a CRC-64 instead, which speeds up large uploads |
+| `AFS_ETAG` | `md5` | `fast` makes ETags from a CRC-64 instead, which speeds up single large uploads |
 | `AFS_DOMAIN` | none | Also accept `<bucket>.<domain>` as host name |
 
 ### How data is stored
 
-Objects up to 128 KiB go into append-only log files, larger ones into files of
+Objects up to 128 KiB go into an append-only log, larger ones into files of
 their own. A write is confirmed once `fdatasync` has put it on the disk; many
-writes share one sync. The index is a single LSM tree (RocksDB) for all buckets.
+writes share one sync. Space in the log that was used by replaced and deleted
+objects is reclaimed in the background. The index is a single LSM tree (RocksDB) for all buckets.
 Everything in it is also in the log, so a lost or damaged index can be made anew
 while the server is stopped:
 
@@ -73,4 +74,6 @@ export CARGO_TARGET_DIR=~/afs-build
 cargo test --workspace
 docker build -f docker/Dockerfile -t afs:dev .
 PYTHON=~/afs-venv/bin/python bash tests/e2e/run.sh uring    # or epoll
+cargo install cargo-fuzz                                    # needs clang
+RUSTC_BOOTSTRAP=1 cargo fuzz run head -- -max_total_time=60 # see fuzz/
 ```

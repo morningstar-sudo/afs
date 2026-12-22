@@ -1,0 +1,7 @@
+GET /bucket/a%20key?partNumber=1&versionId=x HTTP/1.1
+Host: localhost:9000
+Range: bytes=0-9
+x-amz-date: 20231114T221320Z
+x-amz-content-sha256: UNSIGNED-PAYLOAD
+Authorization: AWS4-HMAC-SHA256 Credential=key/20231114/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+

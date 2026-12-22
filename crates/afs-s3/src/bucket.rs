@@ -229,12 +229,12 @@ struct Target {
 }
 
 #[derive(Debug, PartialEq)]
-struct Deletion {
+pub(crate) struct Deletion {
     targets: Vec<Target>,
     quiet: bool,
 }
 
-fn parse_delete(text: &[u8]) -> Option<Deletion> {
+pub(crate) fn parse_delete(text: &[u8]) -> Option<Deletion> {
     let mut found = Deletion {
         targets: Vec::new(),
         quiet: false,
