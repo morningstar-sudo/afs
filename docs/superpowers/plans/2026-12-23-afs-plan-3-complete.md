@@ -18,7 +18,7 @@
 
 ## Quyết định riêng của plan này
 
-1. **Log chung thay cho mỗi worker một log.** Worker gửi thao tác cho luồng ghi log; luồng này gom mọi thao tác đang chờ của mọi worker vào một lần `fdatasync`. Số log đặt bằng `AFS_LOGS`, mặc định chọn theo số đo. Luồng ghi log cấp số thứ tự, nên trong một log số luôn tăng.
+1. **Log chung thay cho mỗi worker một log.** Worker gửi thao tác cho luồng ghi log; luồng này gom mọi thao tác đang chờ của mọi worker vào một lần `fdatasync`. Khi đo, một log nhanh nhất (xem spec, mục 6), nên chỉ có đúng một log và không có biến cấu hình. Luồng ghi log cấp số thứ tự, nên trong một log số luôn tăng.
 2. **Segment được ghi số 0 từ trước,** ở luồng nền, nên commit không phải chờ tạo segment. Thay cho việc tái dùng segment trong spec: cùng lợi ích, không cần theo dõi người đang đọc. Giá phải trả: log ghi xuống ổ gấp đôi.
 3. **Dọn rác bằng cách ghi lại phần sống như một thao tác mới,** qua đúng đường ghi thường và dưới khóa của key, thay vì giữ số thứ tự cũ như spec. Nhờ vậy khôi phục không cần thêm luật nào.
 4. **Copy blob bằng hard link.** Blob không bao giờ đổi, nên copy cả file chỉ là thêm một tên.

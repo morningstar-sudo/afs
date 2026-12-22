@@ -1,6 +1,6 @@
 # AFS: S3 server hiệu năng cao (Rust + asm), giai đoạn 1
 
-Trạng thái: đã duyệt. Ngày: 2026-12-22.
+Trạng thái: đã duyệt. Ngày: 2026-12-22. Cập nhật theo số đo của plan 3: 2026-12-23.
 
 **Nguyên tắc ưu tiên:** tốc độ đọc ghi đứng trước, chỉ sau an toàn dữ liệu và tương thích S3. Khi phải chọn, chọn theo số đo.
 
@@ -56,7 +56,7 @@ Người dùng đã chốt:
 |---|---|
 | Đích | Linux x86-64, kernel tối thiểu 6.1 **[đề xuất]** |
 | Ngôn ngữ | Rust stable, edition 2024 |
-| Asm | File `.s` cú pháp Intel, nhúng bằng `global_asm!`, không cần cài thêm assembler |
+| Asm | `asm!` cú pháp Intel ngay trong Rust, không cần cài thêm assembler |
 | CPU | Chạy trên mọi x86-64-v2. AVX2, SHA-NI, AVX-512, VPCLMULQDQ dò lúc khởi động |
 | Máy phát triển | i5-11400H 12 luồng, WSL2 Ubuntu 22.04 kernel 6.18, RAM 15 GiB, ext4 còn khoảng 33 GiB |
 
@@ -86,8 +86,8 @@ Người dùng đã chốt:
   worker 0   worker 1   ...        worker N-1     mỗi worker ghim một core
   io_uring   io_uring              io_uring       ring, buffer, connection riêng
   HTTP → SigV4 → S3 → lưu trữ
-  log riêng  log riêng             log riêng      ghi nối đuôi, gom fdatasync
      └──────────┴────┬─────┴──────────┘
+              luồng log (dùng chung)              ghi nối đuôi, gom fdatasync của mọi worker
               RocksDB (metadata, dùng chung)
 ```
 
@@ -109,11 +109,9 @@ Người dùng đã chốt:
 
 | Hàm | Kỹ thuật |
 |---|---|
-| MD5 nhiều luồng dữ liệu | 16 làn AVX-512 hoặc 8 làn AVX2. Mỗi worker gom các connection đang chờ băm vào một lô; ít làn thì dùng bản đơn |
-| SHA-256 + MD5 trong một lượt đọc | SHA-NI đan xen MD5 |
-| CRC64NVME, CRC32, CRC32C | Nhân đa thức PCLMULQDQ hoặc VPCLMULQDQ |
+| MD5 nhiều luồng dữ liệu | 16 làn AVX-512 (13,7 GB/s) hoặc 8 làn AVX2 (5,5 GB/s), so với 0,71 GB/s của thư viện. Mỗi worker gom các connection đang chờ băm vào một lô |
 
-- SHA-256 đơn và SHA-1 dùng thư viện.
+- SHA-256, SHA-1 và CRC dùng thư viện. CRC của thư viện đã đạt khoảng 60 GB/s. MD5 đan xen SHA-256 không làm, vì MD5 nhiều làn đã đưa phần MD5 xuống dưới phần SHA-256.
 - Mỗi hàm asm có bản tham chiếu bằng Rust hoặc thư viện, và **chỉ được giữ nếu benchmark nhanh hơn** thư viện tốt nhất hiện có.
 - I/O không viết bằng asm: thời gian nằm trong kernel và ổ đĩa.
 
@@ -138,23 +136,24 @@ Mỗi worker có hạn mức buffer và connection cố định. Vượt hạn m
   format                 phiên bản định dạng, ID ổ
   lock                   flock, chặn hai tiến trình cùng dùng
   meta/                  RocksDB
-  log/<worker>-<n>.seg   segment 256 MiB, ghi nối đuôi
+  log/<n>.seg            segment 256 MiB (AFS_SEGMENT_SIZE), ghi nối đuôi
   blob/<xx>/<id>         dữ liệu object lớn hơn 128 KiB, một file mỗi object hoặc part
 ```
 
 - **Log là nguồn sự thật.** Bản ghi gồm magic, phiên bản, loại, độ dài, mã shard (luôn bằng 0 ở giai đoạn 1, chừa cho nhiều node), số thứ tự toàn cục 64-bit, bucket, key, metadata, dữ liệu nhúng (≤128 KiB) hoặc danh sách ID blob, và CRC32C.
 - **Loại bản ghi:** tạo bucket, xóa bucket, put, delete, tạo multipart, part, hoàn tất, hủy.
-- **RocksDB** lưu key → metadata, số thứ tự và vị trí dữ liệu. WAL của nó tắt, vì log đã làm việc đó; nhờ vậy không ghi hai lần. Các column family được flush nguyên tử.
+- **RocksDB** lưu key → metadata và vị trí bản ghi trong log. WAL của nó tắt, vì log đã làm việc đó; nhờ vậy không ghi hai lần. Các column family được flush nguyên tử.
 - **Một RocksDB dùng chung cho mọi bucket.** Key có dạng `<mã bucket 8 byte><key object>`, nên key của một bucket nằm liền nhau và có bloom filter theo tiền tố bucket. Không tạo column family theo bucket, vì mỗi cái cần memtable và file riêng. Nếu benchmark cho thấy các bucket làm chậm nhau thì chia thành số shard cố định theo hash.
 - **Cách ly giữa các bucket:** mã bucket không bao giờ cấp lại; key RocksDB chỉ được tạo ở một hàm duy nhất; mọi lần quét đặt `iterate_upper_bound`; token phân trang chỉ chứa key, còn mã bucket luôn lấy từ bucket đã kiểm tra quyền. Có test cho các bucket có mã liền kề và token bị sửa.
-- **Commit:** ghi blob → `fdatasync` blob → `fsync` thư mục blob → ghi bản ghi log → `fdatasync` log → cập nhật RocksDB → trả lời. Các PUT đang chờ trên cùng worker dùng chung một lần `fdatasync` log.
-- **Ghi đè đồng thời:** cập nhật metadata giữ khóa theo key; số thứ tự lớn hơn thắng. Delete để lại dấu xóa kèm số thứ tự, chỉ dọn sau checkpoint, để PUT cũ đến muộn không làm object sống lại.
-- **`If-None-Match: *`:** giữ chỗ key trong RAM từ lúc kiểm tra tới khi commit xong.
+- **Commit:** ghi blob → `fdatasync` blob → `fsync` thư mục blob → ghi bản ghi log → `fdatasync` log → cập nhật RocksDB → trả lời. Các PUT đang chờ trên mọi worker dùng chung một lần `fdatasync` log. **Chỉ có một log:** trên máy phát triển, PUT 4 KiB ở 64 kết nối đạt 21,9 nghìn/giây với 1 log, 19,2 với 2, 15,4 với 4 và 8,5 với 12, vì nhiều `fdatasync` cùng lúc làm chậm nhau.
+- **Ghi đè đồng thời:** kiểm tra điều kiện, ghi log và cập nhật metadata nằm trong một khóa theo key. Số thứ tự do luồng log cấp nên luôn tăng dọc theo log.
+- **`If-None-Match: *`:** kiểm tra dưới khóa của key, giữ tới khi commit xong.
 - **Multipart hoàn tất:** chỉ ghi danh sách blob của các part, không copy dữ liệu. Part nhỏ hơn hoặc bằng 128 KiB cũng lưu thành blob. ETag theo công thức S3: MD5 của chuỗi MD5 các part, kèm `-<số part>`.
-- **Checkpoint:** định kỳ flush RocksDB rồi lưu vị trí log đã áp dụng của từng worker.
+- **Copy:** thêm hard link tới blob, vì blob không bao giờ đổi. Giữ nguyên ETag và kích thước part của bản gốc.
+- **Checkpoint:** vị trí log đã áp dụng được ghi cùng mỗi lần cập nhật RocksDB, nên luôn khớp với những gì đã flush.
 - **Khôi phục:** đọc lại log từ checkpoint và áp dụng theo số thứ tự; áp dụng lại nhiều lần vẫn ra cùng kết quả. Bản ghi hỏng ở đuôi segment đang ghi dở thì cắt bỏ. Hỏng ở giữa log thì dừng và báo vị trí. Blob không có gì trỏ tới thì xóa.
 - **Dựng lại metadata:** `afs rebuild-index` tạo lại `meta/` từ toàn bộ log khi RocksDB hỏng.
-- **Dọn rác:** segment còn dưới 50% dữ liệu sống được chép phần sống sang segment mới, giữ nguyên số thứ tự, rồi xóa. Bản ghi delete chỉ được bỏ khi không còn segment nào chứa số thứ tự nhỏ hơn. File đang được đọc chỉ xóa khi hết người đọc.
+- **Dọn rác:** segment cũ nhất được dọn trước: bản ghi còn sống được ghi lại như một thao tác mới ở cuối log, dưới khóa của key; sau đó flush RocksDB rồi mới xóa segment. Vì luôn dọn từ cũ đến mới, bản ghi delete bỏ được mà object không sống lại. Bắt đầu khi log dùng hơn 2 lần phần sống cộng 3 segment, nên khuếch đại ghi có trần. File đang được đọc chỉ xóa khi hết người đọc.
 - **Lỗi đĩa:** `fdatasync` lỗi thì tiến trình thoát, vì không còn biết dữ liệu nào đã xuống đĩa. Đĩa gần đầy thì PUT trả lỗi 507 từ một ngưỡng dự trữ, để DELETE, dọn rác và RocksDB vẫn còn chỗ ghi.
 
 ### Giữ tốc độ ổn định theo thời gian
@@ -162,9 +161,9 @@ Mỗi worker có hạn mức buffer và connection cố định. Vượt hạn m
 Mục tiêu là tốc độ đọc ghi không tụt dần khi dữ liệu bị ghi đè và xóa nhiều. Mọi việc dưới đây tự chạy nền.
 
 - **Chống phân mảnh từ đầu:** blob biết trước kích thước được `fallocate` đủ chỗ trước khi ghi. Segment luôn cấp phát trọn 256 MiB.
-- **Tự dồn segment:** đây là bước dọn rác ở trên. Nó chạy mạnh khi server rảnh, có trần băng thông khi bận, và giảm tốc khi độ trễ request tăng. Khi đĩa gần đầy thì được ưu tiên hơn. RocksDB dùng chung trần băng thông này.
-- **Tái dùng segment:** segment đã dọn xong được giữ lại một số lượng nhỏ để ghi đè thay vì xóa, giúp `fdatasync` đỡ phải cập nhật metadata của ext4. Mỗi lần dùng lại tăng số thế hệ; số này nằm trong từng bản ghi, nên khi khôi phục, bản ghi thế hệ cũ được hiểu là hết log chứ không phải dữ liệu hỏng.
-- **Xóa blob theo lô, có giới hạn tốc độ**, để tránh dồn nhiều lệnh xóa và discard cùng lúc.
+- **Tự dồn segment:** đây là bước dọn rác ở trên. Nó nghỉ xen kẽ để nhường request, và chạy hết tốc lực khi log dùng hơn 3 lần phần sống cộng 12 segment hoặc khi đĩa gần đầy.
+- **Ghi số 0 từ trước:** một luồng nền ghi đầy số 0 vào segment kế tiếp, nên `fdatasync` không phải cập nhật metadata của ext4 (0,65 ms thay vì 1,42 ms). Đổi lại, log ghi xuống ổ gấp đôi. Cách này thay cho việc tái dùng segment, vì cùng lợi ích mà không cần theo dõi người đang đọc.
+- **Xóa blob ở một luồng riêng**, nên không làm request phải chờ.
 - **TRIM do máy chủ chạy, không phải AFS:** lệnh TRIM cả ổ (`FITRIM`) cần quyền `CAP_SYS_ADMIN`, trái với việc container bỏ mọi capability. Tài liệu triển khai hướng dẫn bật `fstrim.timer`. Ổ WSL hiện tại đã mount với `discard`, nên tự TRIM khi xóa file.
 - **Không dồn lại blob lớn đã ghi:** trên SSD lợi ích nhỏ mà tốn thêm lượt ghi. Chỉ xem lại nếu benchmark dài cho thấy blob phân mảnh nhiều (đo bằng `filefrag`).
 
@@ -180,6 +179,7 @@ Mục tiêu là tốc độ đọc ghi không tụt dần khi dữ liệu bị g
 | `AFS_REGION` | `us-east-1` | Region dùng để kiểm tra chữ ký |
 | `AFS_WORKERS` | số CPU được cấp | Số worker |
 | `AFS_META_CACHE` | `512MiB` | Cache của RocksDB |
+| `AFS_SEGMENT_SIZE` | `256MiB` | Kích thước một file log, từ 1 MiB đến 1 GiB |
 | `AFS_IO` | `auto` | `auto`, `uring`, `epoll` |
 | `AFS_SYNC` | `always` | `always` an toàn; `none` nhanh hơn, có thể mất dữ liệu vừa ghi khi mất điện |
 | `AFS_ETAG` | `md5` | `md5` tương thích; `fast` bỏ MD5, ETag có dạng `<32 hex>-1` |
@@ -201,7 +201,7 @@ Mục tiêu là tốc độ đọc ghi không tụt dần khi dữ liệu bị g
 
 - Fuzz bằng `cargo-fuzz`: HTTP, URI, chunk, XML, bản ghi log.
 - Chạy test của `afs-hash` với buffer đặt sát guard page để bắt asm đọc hoặc ghi quá biên.
-- Giới hạn: header 16 KiB, key 1024 byte, XML 2 MiB, một PUT 5 GiB, 10000 part, timeout header 10 giây, kết nối rảnh 60 giây.
+- Giới hạn: header 16 KiB, key 1024 byte, XML 8 MiB, một PUT 5 GiB, 10000 part, timeout header 10 giây, kết nối rảnh 60 giây.
 
 ## 10. Kiểm thử
 
