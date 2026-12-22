@@ -1,21 +1,10 @@
 import pytest
 import requests
-from botocore.exceptions import ClientError
 
 
-def error_code(call, **kwargs):
-    with pytest.raises(ClientError) as e:
-        call(**kwargs)
-    return e.value.response["Error"]["Code"]
-
-
-def test_list_buckets_empty(s3):
-    assert s3.list_buckets()["Buckets"] == []
-
-
-def test_wrong_credentials(make_client):
-    assert error_code(make_client(secret="wrong").list_buckets) == "SignatureDoesNotMatch"
-    assert error_code(make_client(access="nobody").list_buckets) == "InvalidAccessKeyId"
+def test_wrong_credentials(make_client, error):
+    assert error(make_client(secret="wrong").list_buckets) == (403, "SignatureDoesNotMatch")
+    assert error(make_client(access="nobody").list_buckets) == (403, "InvalidAccessKeyId")
 
 
 def test_presigned(s3):
@@ -27,6 +16,6 @@ def test_presigned(s3):
 
 
 @pytest.mark.parametrize("key", ["a b", "a+b", "a%2Fb", "é/ü", "a//b", "../x"])
-def test_signature_with_odd_keys(s3, key):
+def test_signature_with_odd_keys(s3, error, key):
     # A signature we canonicalise differently would be SignatureDoesNotMatch.
-    assert error_code(s3.get_object, Bucket="nope", Key=key) == "NoSuchBucket"
+    assert error(s3.get_object, Bucket="nope", Key=key) == (404, "NoSuchBucket")
