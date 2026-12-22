@@ -32,6 +32,7 @@ errors! {
     CONTENT_SHA256_MISMATCH = 400 "XAmzContentSHA256Mismatch" "The provided 'x-amz-content-sha256' header does not match what was computed.";
     NO_SUCH_BUCKET = 404 "NoSuchBucket" "The specified bucket does not exist";
     NO_SUCH_KEY = 404 "NoSuchKey" "The specified key does not exist.";
+    NO_SUCH_VERSION = 404 "NoSuchVersion" "The specified version does not exist.";
     BUCKET_EXISTS = 409 "BucketAlreadyOwnedByYou" "Your previous request to create the named bucket succeeded and you already own it.";
     BUCKET_NOT_EMPTY = 409 "BucketNotEmpty" "The bucket you tried to delete is not empty";
     INVALID_BUCKET_NAME = 400 "InvalidBucketName" "The specified bucket is not valid.";

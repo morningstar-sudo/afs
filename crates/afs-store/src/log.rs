@@ -14,7 +14,7 @@ use rocksdb::WriteBatch;
 use crate::blocking;
 use crate::index::{self, Index};
 use crate::record::{Location, ObjectMeta, Op, encode};
-use crate::recover::Position;
+use crate::recover::{Applied, Position, StreamEnd};
 use crate::segment::{self, DATA_START};
 
 pub(crate) struct LogConfig {
@@ -34,6 +34,8 @@ struct Inner {
     index: Arc<Index>,
     next_seq: Arc<AtomicU64>,
     state: RefCell<State>,
+    /// The segment that was there before. All others are made by us.
+    found: Option<u32>,
     work: Event,
     writes: Cell<u64>,
 }
@@ -42,14 +44,18 @@ struct State {
     queue: VecDeque<Group>,
     /// Where the next record goes.
     next: Position,
+    generation: u32,
 }
 
 /// Records written and synced together, all in one segment.
 struct Group {
     start: Position,
+    generation: u32,
     bytes: Vec<u8>,
     batch: WriteBatch,
     last_seq: u64,
+    /// The space that the last record takes.
+    last_len: u32,
     after: Vec<Box<dyn FnOnce()>>,
     done: Rc<Done>,
 }
@@ -75,14 +81,17 @@ impl Log {
     /// Goes on after `end`, or begins a new stream.
     pub fn open(
         config: LogConfig,
-        end: Option<Position>,
+        end: Option<StreamEnd>,
         index: Arc<Index>,
         next_seq: Arc<AtomicU64>,
     ) -> Log {
-        let next = end.unwrap_or(Position {
-            segment: 0,
-            offset: DATA_START,
-        });
+        let next = end.map_or(
+            Position {
+                segment: 0,
+                offset: DATA_START,
+            },
+            |e| e.position,
+        );
         let inner = Rc::new(Inner {
             config,
             index,
@@ -90,7 +99,9 @@ impl Log {
             state: RefCell::new(State {
                 queue: VecDeque::new(),
                 next,
+                generation: end.map_or_else(segment::new_generation, |e| e.generation),
             }),
+            found: end.map(|e| e.position.segment),
             work: Event::new(),
             writes: Cell::new(0),
         });
@@ -113,7 +124,9 @@ impl Log {
         let seq = self.0.next_seq.fetch_add(1, Ordering::Relaxed);
         let op = op(seq);
         if state.queue.is_empty() {
-            state.queue.push_back(Group::new(state.next));
+            state
+                .queue
+                .push_back(Group::new(state.next, state.generation));
         }
         let mut data_at = 0;
         // A second round is needed when the record does not fit the segment.
@@ -122,7 +135,7 @@ impl Log {
             let before = group.bytes.len();
             data_at = encode(
                 &mut group.bytes,
-                segment::GENERATION,
+                group.generation,
                 seq,
                 if self.0.config.sync {
                     group.start.offset
@@ -141,10 +154,13 @@ impl Log {
                 segment: state.next.segment + 1,
                 offset: DATA_START,
             };
+            state.generation = segment::new_generation();
             if group.bytes.is_empty() {
                 state.queue.pop_back();
             }
-            state.queue.push_back(Group::new(state.next));
+            state
+                .queue
+                .push_back(Group::new(state.next, state.generation));
         }
         let group = state.queue.back_mut().expect("a group was added");
         assert!(!group.bytes.is_empty(), "a record is larger than a segment");
@@ -156,7 +172,9 @@ impl Log {
         index::apply(&mut group.batch, &op, location, old);
         group.after.push(Box::new(after));
         group.last_seq = seq;
-        state.next.offset = group.start.offset + group.bytes.len() as u32;
+        let end = group.start.offset + group.bytes.len() as u32;
+        group.last_len = end - state.next.offset;
+        state.next.offset = end;
         self.0.work.notify(1);
         Commit(group.done.clone())
     }
@@ -168,12 +186,14 @@ impl Log {
 }
 
 impl Group {
-    fn new(start: Position) -> Self {
+    fn new(start: Position, generation: u32) -> Self {
         Group {
             start,
+            generation,
             bytes: Vec::new(),
             batch: WriteBatch::default(),
             last_seq: 0,
+            last_len: 0,
             after: Vec::new(),
             done: Rc::default(),
         }
@@ -205,9 +225,11 @@ impl Inner {
     ) -> Result<(), crate::Error> {
         let Group {
             start,
+            generation,
             bytes,
             mut batch,
             last_seq,
+            last_len,
             after,
             done,
         } = group;
@@ -224,7 +246,7 @@ impl Inner {
                 if let Some((_, full)) = open {
                     full.sync_data().await?;
                 }
-                let file = self.open_segment(start.segment).await?;
+                let file = self.open_segment(start.segment, generation).await?;
                 &mut open.insert((start.segment, file)).1
             }
         };
@@ -235,7 +257,12 @@ impl Inner {
         }
         self.writes.set(self.writes.get() + 1);
 
-        index::set_position(&mut batch, self.config.stream, end, last_seq);
+        let last = Applied {
+            end,
+            seq: last_seq,
+            len: last_len,
+        };
+        index::set_position(&mut batch, self.config.stream, last);
         self.index.write(batch)?;
         self.index.checkpoint_after(len)?;
         for f in after {
@@ -246,7 +273,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn open_segment(&self, number: u32) -> std::io::Result<File> {
+    async fn open_segment(&self, number: u32, generation: u32) -> std::io::Result<File> {
         let LogConfig {
             dir,
             stream,
@@ -254,9 +281,10 @@ impl Inner {
             ..
         } = &self.config;
         let path = segment::path(dir, *stream, number);
-        if !path.exists() {
+        if self.found != Some(number) {
+            // Fails if there is one: nothing may ever be written over.
             let (dir, stream, size) = (dir.clone(), *stream, *segment_size);
-            blocking(move || segment::create(&dir, stream, number, size)).await?;
+            blocking(move || segment::create(&dir, stream, number, generation, size)).await?;
         }
         OpenOptions::new().write(true).open(path).await
     }
@@ -271,7 +299,7 @@ mod tests {
 
     const SIZE: u32 = 64 * 1024;
 
-    fn log(dir: &std::path::Path, end: Option<Position>) -> Log {
+    fn log(dir: &std::path::Path, end: Option<StreamEnd>) -> Log {
         let config = LogConfig {
             dir: dir.join("log"),
             stream: 2,
@@ -310,7 +338,7 @@ mod tests {
         })
         .unwrap();
         assert!(seen.iter().copied().eq(1..=256));
-        assert!(ends[&2].segment >= 4);
-        assert_eq!(log.0.index.positions().unwrap()[&2].0, ends[&2]);
+        assert!(ends[&2].position.segment >= 4);
+        assert_eq!(log.0.index.positions().unwrap()[&2].end, ends[&2].position);
     }
 }

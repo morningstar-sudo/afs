@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use afs_store::Bucket;
+use afs_store::{Bucket, ObjectMeta};
 use futures_util::future::join_all;
 use quick_xml::events::Event;
 
 use crate::body::Body;
 use crate::checksum::Digests;
+use crate::conditions;
 use crate::error::S3Error;
 use crate::request::Request;
 use crate::xml::Xml;
@@ -140,19 +141,35 @@ impl Worker {
         let xml = body.read_all(MAX_DELETE).await?;
         digests.update(&xml);
         digests.finish(body)?;
-        let Deletion { keys, quiet } = parse_delete(&xml).ok_or(S3Error::MALFORMED_XML)?;
+        let Deletion { targets, quiet } = parse_delete(&xml).ok_or(S3Error::MALFORMED_XML)?;
 
         // All at once, so that they share the syncs of the log.
-        let results = join_all(keys.iter().map(async |key| {
+        let results = join_all(targets.iter().map(async |target| {
+            let Target {
+                key,
+                etag,
+                version,
+                has_more,
+            } = target;
             if key.is_empty() || key.len() > 1024 {
                 return Err(S3Error::KEY_TOO_LONG);
             }
-            let done = self.store.delete(&bucket, key.as_bytes(), |_| true).await;
+            if version.as_ref().is_some_and(|v| v != "null") {
+                return Err(S3Error::NO_SUCH_VERSION);
+            }
+            if *has_more {
+                return Err(S3Error::NOT_IMPLEMENTED);
+            }
+            let check = |old: Option<&ObjectMeta>| match (etag, old) {
+                (Some(etag), Some(old)) => conditions::matches(etag, &old.etag.to_string()),
+                _ => true,
+            };
+            let done = self.store.delete(&bucket, key.as_bytes(), check).await;
             done.map_err(S3Error::from)
         }))
         .await;
         let mut out = Xml::new("DeleteResult");
-        for (key, result) in keys.iter().zip(results) {
+        for (Target { key, .. }, result) in targets.iter().zip(results) {
             match result {
                 Ok(_) if quiet => {}
                 Ok(_) => {
@@ -201,21 +218,32 @@ fn is_bucket_name(name: &str) -> bool {
         && name.parse::<std::net::Ipv4Addr>().is_err()
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct Target {
+    key: String,
+    /// Delete only this content.
+    etag: Option<String>,
+    version: Option<String>,
+    /// There were conditions we do not know.
+    has_more: bool,
+}
+
 #[derive(Debug, PartialEq)]
 struct Deletion {
-    keys: Vec<String>,
+    targets: Vec<Target>,
     quiet: bool,
 }
 
 fn parse_delete(xml: &[u8]) -> Option<Deletion> {
     let mut reader = quick_xml::Reader::from_str(str::from_utf8(xml).ok()?);
     let mut found = Deletion {
-        keys: Vec::new(),
+        targets: Vec::new(),
         quiet: false,
     };
     let mut path: Vec<String> = Vec::new();
     let mut text = String::new();
-    let mut key: Option<String> = None;
+    let mut target = Target::default();
+    let mut has_key = false;
     loop {
         match reader.read_event().ok()? {
             Event::Start(tag) => {
@@ -237,8 +265,19 @@ fn parse_delete(xml: &[u8]) -> Option<Deletion> {
             Event::End(_) => {
                 let names: Vec<&str> = path.iter().map(String::as_str).collect();
                 match names[..] {
-                    [_, "Object", "Key"] => key = Some(std::mem::take(&mut text)),
-                    [_, "Object"] => found.keys.push(key.take()?),
+                    [_, "Object", "Key"] => {
+                        target.key = std::mem::take(&mut text);
+                        has_key = true;
+                    }
+                    [_, "Object", "ETag"] => target.etag = Some(std::mem::take(&mut text)),
+                    [_, "Object", "VersionId"] => {
+                        target.version = Some(std::mem::take(&mut text));
+                    }
+                    [_, "Object", _] => target.has_more = true,
+                    [_, "Object"] if std::mem::take(&mut has_key) => {
+                        found.targets.push(std::mem::take(&mut target));
+                    }
+                    [_, "Object"] => return None,
                     [_, "Quiet"] => found.quiet = text.trim() == "true",
                     _ => {}
                 }
@@ -250,7 +289,7 @@ fn parse_delete(xml: &[u8]) -> Option<Deletion> {
             _ => {}
         }
     }
-    let count = found.keys.len();
+    let count = found.targets.len();
     (path.is_empty() && (1..=MAX_DELETE_KEYS).contains(&count)).then_some(found)
 }
 
@@ -274,12 +313,22 @@ mod tests {
     #[test]
     fn delete_xml() {
         let xml = "<?xml version=\"1.0\"?><Delete xmlns=\"x\">\n <Object><Key> a&lt;&#x1;&amp;é\
-                   </Key><VersionId/></Object><Object><Key><![CDATA[<b>]]></Key></Object>\
+                   </Key><VersionId/><ETag>&quot;e&quot;</ETag></Object><Object><Key><![CDATA[<b>]]></Key></Object>\
                    <Quiet>true</Quiet></Delete>";
         assert_eq!(
             parse_delete(xml.as_bytes()),
             Some(Deletion {
-                keys: vec![" a<\u{1}&é".into(), "<b>".into()],
+                targets: vec![
+                    Target {
+                        key: " a<\u{1}&é".into(),
+                        etag: Some("\"e\"".into()),
+                        ..Target::default()
+                    },
+                    Target {
+                        key: "<b>".into(),
+                        ..Target::default()
+                    },
+                ],
                 quiet: true
             })
         );

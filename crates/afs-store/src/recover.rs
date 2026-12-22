@@ -20,34 +20,48 @@ pub(crate) struct Position {
     pub offset: u32,
 }
 
+/// The last record of a stream that the index has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Applied {
+    pub end: Position,
+    pub seq: u64,
+    /// The space it takes in the log.
+    pub len: u32,
+}
+
+/// Where a stream goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamEnd {
+    pub position: Position,
+    /// Of the segment in there.
+    pub generation: u32,
+}
+
 /// A record found in the log.
 pub(crate) struct Replayed {
     pub seq: u64,
     pub op: Op,
     pub data: Location,
     pub end: Position,
+    pub len: u32,
 }
 
 /// Hands every record after the `from` positions to `apply`, over all streams
 /// in the order of their numbers. Returns where each stream ends. Leftovers of
-/// writes that never finished are cut off, so that the streams can go on.
+/// writes that never finished are cut off, so that the streams can go on, and
+/// everything handed out is on disk when this returns.
 pub(crate) fn replay(
     log_dir: &Path,
-    from: &BTreeMap<u16, Position>,
+    from: &BTreeMap<u16, Applied>,
     segment_size: u32,
     mut apply: impl FnMut(Replayed) -> Result<(), Error>,
-) -> Result<BTreeMap<u16, Position>, Error> {
+) -> Result<BTreeMap<u16, StreamEnd>, Error> {
     let mut segments: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     for (stream, n) in segment::list(log_dir)? {
         segments.entry(stream).or_default().push(n);
     }
-    for (&stream, position) in from {
-        if !segments.contains_key(&stream) {
-            return Err(Error::Corrupt {
-                file: segment::path(log_dir, stream, position.segment),
-                offset: 0,
-            });
-        }
+    if from.keys().any(|stream| !segments.contains_key(stream)) {
+        return Err(log_too_short());
     }
 
     let mut readers = Vec::new();
@@ -72,14 +86,30 @@ pub(crate) fn replay(
             std::fs::remove_file(broken)?;
             segment::sync_dir(log_dir)?;
         }
-        let Some(end) = reader.end else { continue };
+        let Some(position) = reader.end else {
+            continue;
+        };
+        let path = segment::path(log_dir, reader.stream, position.segment);
         if reader.dirty {
-            let path = segment::path(log_dir, reader.stream, end.segment);
-            segment::cut(&path, end.offset, segment_size)?;
+            segment::cut(&path, position.offset, segment_size)?;
+        } else {
+            // A process that was killed may have written records and not
+            // synced them. We could read them, but a power failure could still
+            // take them back, after the index and deletions relied on them.
+            File::open(&path)?.sync_data()?;
         }
+        let end = StreamEnd {
+            position,
+            generation: reader.generation,
+        };
         ends.insert(reader.stream, end);
     }
     Ok(ends)
+}
+
+/// The log and the index are not from the same moment.
+fn log_too_short() -> Error {
+    Error::Index("it has records that are missing from the log".into())
 }
 
 /// Orders the next records of the streams by their number.
@@ -107,9 +137,10 @@ struct StreamReader {
     stream: u16,
     /// Segments not opened yet, the next one last.
     todo: Vec<u32>,
-    from: Option<Position>,
+    from: Option<Applied>,
     current: Option<SegmentReader>,
     last_seq: u64,
+    generation: u32,
     /// Results, valid once `next` has returned `None`.
     end: Option<Position>,
     dirty: bool,
@@ -117,8 +148,8 @@ struct StreamReader {
 }
 
 impl StreamReader {
-    fn new(log_dir: &Path, stream: u16, mut todo: Vec<u32>, from: Option<Position>) -> Self {
-        todo.retain(|&n| from.is_none_or(|p| n >= p.segment));
+    fn new(log_dir: &Path, stream: u16, mut todo: Vec<u32>, from: Option<Applied>) -> Self {
+        todo.retain(|&n| from.is_none_or(|p| n >= p.end.segment));
         todo.reverse();
         StreamReader {
             log_dir: log_dir.to_owned(),
@@ -126,7 +157,8 @@ impl StreamReader {
             todo,
             from,
             current: None,
-            last_seq: 0,
+            last_seq: from.map_or(0, |p| p.seq),
+            generation: 0,
             end: None,
             dirty: false,
             unfinished_segment: None,
@@ -155,6 +187,7 @@ impl StreamReader {
                     return Err(self.corrupt(segment, start));
                 }
                 reader.offset = start + len.next_multiple_of(ALIGN) as u32;
+                let len = reader.offset - start;
                 let end = Position {
                     segment,
                     offset: reader.offset,
@@ -170,6 +203,7 @@ impl StreamReader {
                         offset: start + record.data_at,
                     },
                     end,
+                    len,
                 }));
             }
             if reader.has_data_from(start)? {
@@ -189,23 +223,29 @@ impl StreamReader {
     /// Returns `false` when there are no more segments.
     fn open_next(&mut self) -> Result<bool, Error> {
         let Some(number) = self.todo.pop() else {
+            if self.from.is_some() && self.end.is_none() {
+                return Err(log_too_short());
+            }
             return Ok(false);
         };
         let expected = match (self.end, self.from) {
             (Some(end), _) => Some(end.segment + 1),
-            (None, Some(from)) => Some(from.segment),
+            (None, Some(from)) => Some(from.end.segment),
             (None, None) => None,
         };
         if let Some(n) = expected
             && n != number
         {
+            if self.end.is_none() {
+                return Err(log_too_short());
+            }
             return Err(self.corrupt(n, 0));
         }
         let path = segment::path(&self.log_dir, self.stream, number);
         let file = File::open(&path)?;
         let Some(generation) = segment::read_generation(&file, self.stream, number)? else {
             // Creating the next segment was cut short: it never held a record.
-            let resumes_here = self.from.is_some_and(|p| p.segment == number);
+            let resumes_here = self.from.is_some_and(|p| p.end.segment == number);
             if self.todo.is_empty() && !resumes_here {
                 self.unfinished_segment = Some(path);
                 return Ok(false);
@@ -213,14 +253,15 @@ impl StreamReader {
             return Err(self.corrupt(number, 0));
         };
         let offset = match self.from {
-            Some(p) if p.segment == number => p.offset,
+            Some(p) if p.end.segment == number => p.end.offset,
             _ => DATA_START,
         };
         self.end = Some(Position {
             segment: number,
             offset,
         });
-        self.current = Some(SegmentReader {
+        self.generation = generation;
+        let mut reader = SegmentReader {
             len: file.metadata()?.len(),
             file,
             number,
@@ -228,7 +269,15 @@ impl StreamReader {
             offset,
             window: Vec::new(),
             window_at: 0,
-        });
+        };
+        if let Some(applied) = self.from.filter(|p| p.end.segment == number) {
+            let start = offset.checked_sub(applied.len).ok_or_else(log_too_short)?;
+            let last = reader.record_at(start)?;
+            if last.is_none_or(|(record, _)| record.seq != applied.seq) {
+                return Err(log_too_short());
+            }
+        }
+        self.current = Some(reader);
         Ok(true)
     }
 }
@@ -341,7 +390,7 @@ mod tests {
         }
 
         fn segment(&mut self, stream: u16, number: u32, groups: &[&[u64]]) {
-            segment::create(self.dir.path(), stream, number, SIZE).unwrap();
+            segment::create(self.dir.path(), stream, number, 1, SIZE).unwrap();
             let mut bytes = vec![0; DATA_START as usize];
             self.ends.clear();
             for group in groups {
@@ -371,7 +420,7 @@ mod tests {
             self.write(0, number, at, &[byte[0] ^ 1]);
         }
 
-        fn replay_from(&self, from: &[(u16, Position)]) -> Result<Vec<u64>, Error> {
+        fn replay_from(&self, from: &[(u16, Applied)]) -> Result<Vec<u64>, Error> {
             let mut seqs = vec![];
             let from = from.iter().copied().collect();
             replay(self.dir.path(), &from, SIZE, |r| {
@@ -405,9 +454,13 @@ mod tests {
     fn resumes_after_a_position() {
         let mut w = Writer::new();
         w.segment(0, 0, &[&[1, 2, 3]]);
-        let after_two = Position {
-            segment: 0,
-            offset: w.ends[1],
+        let after_two = Applied {
+            end: Position {
+                segment: 0,
+                offset: w.ends[1],
+            },
+            seq: 2,
+            len: w.ends[1] - w.ends[0],
         };
         w.segment(0, 1, &[&[4]]);
         assert_eq!(w.replay_from(&[(0, after_two)]).unwrap(), [3, 4]);

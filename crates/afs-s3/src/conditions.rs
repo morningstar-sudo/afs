@@ -20,7 +20,7 @@ pub(crate) fn modified(meta: &ObjectMeta) -> SystemTime {
 }
 
 /// Whether a list like `"a", W/"b"` or `*` contains the ETag.
-fn matches(list: &str, etag: &str) -> bool {
+pub(crate) fn matches(list: &str, etag: &str) -> bool {
     list.split(',').map(str::trim).any(|t| {
         let t = t.strip_prefix("W/").unwrap_or(t);
         t == "*" || t.trim_matches('"') == etag

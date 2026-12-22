@@ -23,7 +23,7 @@ use rocksdb::{
 
 use crate::Error;
 use crate::record::{Entry, Location, ObjectMeta, Op, Reader, put_u32, put_u64};
-use crate::recover::Position;
+use crate::recover::{Applied, Position};
 
 const POSITION: u8 = 0;
 const BUCKET: u8 = 1;
@@ -56,11 +56,12 @@ pub(crate) fn object_key(bucket: u64, key: &[u8]) -> Vec<u8> {
     k
 }
 
-pub(crate) fn set_position(batch: &mut WriteBatch, stream: u16, at: Position, last_seq: u64) {
-    let mut v = Vec::with_capacity(16);
-    put_u32(&mut v, at.segment);
-    put_u32(&mut v, at.offset);
-    put_u64(&mut v, last_seq);
+pub(crate) fn set_position(batch: &mut WriteBatch, stream: u16, last: Applied) {
+    let mut v = Vec::with_capacity(20);
+    put_u32(&mut v, last.end.segment);
+    put_u32(&mut v, last.end.offset);
+    put_u64(&mut v, last.seq);
+    put_u32(&mut v, last.len);
     batch.put(tagged(POSITION, &stream.to_be_bytes()), v);
 }
 
@@ -87,6 +88,8 @@ pub(crate) fn apply(batch: &mut WriteBatch, op: &Op, data: Location, old: Option
             batch.put(object_key(*bucket, key), entry.encode());
             for blob in &meta.blobs {
                 batch.put(tagged(LIVE_BLOB, &blob.id.to_be_bytes()), []);
+                // Should an ID ever be used again, its past must not count.
+                batch.delete(tagged(DEAD_BLOB, &blob.id.to_be_bytes()));
             }
         }
         Op::Delete { bucket, key } => batch.delete(object_key(*bucket, key)),
@@ -141,19 +144,20 @@ impl Index {
         Ok(())
     }
 
-    /// Per stream, the end of the last record in the index, and its number.
-    pub fn positions(&self) -> Result<BTreeMap<u16, (Position, u64)>, Error> {
+    /// Per stream, the last record in the index.
+    pub fn positions(&self) -> Result<BTreeMap<u16, Applied>, Error> {
         self.scan(POSITION, |key, value| {
             let mut r = Reader(value);
             Some((
                 u16::from_be_bytes(key.try_into().ok()?),
-                (
-                    Position {
+                Applied {
+                    end: Position {
                         segment: r.u32()?,
                         offset: r.u32()?,
                     },
-                    r.u64()?,
-                ),
+                    seq: r.u64()?,
+                    len: r.u32()?,
+                },
             ))
         })
     }

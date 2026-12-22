@@ -306,3 +306,39 @@ fn request_ids_are_unique() {
         assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 1000);
     });
 }
+
+#[test]
+fn delete_objects_honours_conditions() {
+    with_client(|c| {
+        call(c, "PUT", "/bkt", &[], b"");
+        for key in ["a", "b", "c", "d"] {
+            call(c, "PUT", &format!("/bkt/{key}"), &[], b"x");
+        }
+        let xml = "<Delete><Object><Key>a</Key><ETag>\"no\"</ETag></Object>\
+                   <Object><Key>b</Key><VersionId>v1</VersionId></Object>\
+                   <Object><Key>c</Key><VersionId>null</VersionId>\
+                   <ETag>&quot;9dd4e461268c8034f5c8564e155c67a6&quot;</ETag></Object>\
+                   <Object><Key>d</Key><Size>5</Size></Object></Delete>";
+        let len = xml.len().to_string();
+        let headers = [("content-length", len.as_str())];
+        let hash = hash(xml.as_bytes());
+        let signed = sign("POST", "/bkt", "delete=", &hash, &headers, unix_now());
+        c.write_all(signed.head.as_bytes()).unwrap();
+        c.write_all(xml.as_bytes()).unwrap();
+        let r = read_reply(c, true);
+        for part in [
+            "<Key>a</Key><Code>PreconditionFailed</Code>",
+            "<Key>b</Key><Code>NoSuchVersion</Code>",
+            "<Deleted><Key>c</Key></Deleted>",
+            "<Key>d</Key><Code>NotImplemented</Code>",
+        ] {
+            assert!(r.text().contains(part), "{part} in {}", r.text());
+        }
+        for (key, status) in [("a", 200), ("b", 200), ("c", 404), ("d", 200)] {
+            assert_eq!(
+                call(c, "GET", &format!("/bkt/{key}"), &[], b"").status,
+                status
+            );
+        }
+    });
+}

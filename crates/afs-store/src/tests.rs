@@ -400,3 +400,169 @@ fn unused_blobs_are_deleted() {
         assert_eq!(get(&w, "b", b"big").await.unwrap(), content(300_000, 1));
     });
 }
+
+fn segments(dir: &Path) -> Vec<std::path::PathBuf> {
+    let files = std::fs::read_dir(dir.join("log")).unwrap();
+    let mut files: Vec<_> = files.map(|f| f.unwrap().path()).collect();
+    files.sort();
+    files
+}
+
+/// A copy of a running store can have a log older than its index. Going on
+/// from there would write over confirmed objects.
+#[test]
+fn log_behind_the_index_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut early = vec![];
+    with_store(dir, async |w| {
+        w.create_bucket("b", 1).await.unwrap();
+        put(&w, "b", b"first", b"x").await;
+        early = std::fs::read(&segments(dir)[0]).unwrap();
+        for i in 0..12u8 {
+            put(&w, "b", &[i], &content(120_000, i)).await;
+        }
+        w.close_for_test();
+    });
+    let files = segments(dir);
+    assert_eq!(files.len(), 2);
+
+    let newest = std::fs::read(&files[1]).unwrap();
+    std::fs::remove_file(&files[1]).unwrap();
+    assert!(matches!(Store::open(options(dir)), Err(Error::Index(_))));
+    let mut shorter = newest.clone();
+    shorter[1000..].fill(0);
+    std::fs::write(&files[1], shorter).unwrap();
+    assert!(matches!(Store::open(options(dir)), Err(Error::Index(_))));
+    std::fs::write(&files[1], newest).unwrap();
+    with_store(dir, async |w| {
+        assert_eq!(get(&w, "b", &[11]).await.unwrap(), content(120_000, 11));
+    });
+
+    // What is left of the log can still be used, if one asks for it.
+    std::fs::remove_file(&files[1]).unwrap();
+    std::fs::write(&files[0], early).unwrap();
+    Store::rebuild_index(options(dir)).unwrap();
+    with_store(dir, async |w| {
+        assert_eq!(get(&w, "b", b"first").await.unwrap(), b"x");
+        assert_eq!(get(&w, "b", &[0]).await, None);
+        put(&w, "b", b"new", b"y").await;
+        assert_eq!(get(&w, "b", b"first").await.unwrap(), b"x");
+    });
+}
+
+#[test]
+fn failed_rebuild_keeps_the_old_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    with_store(dir, async |w| {
+        w.create_bucket("b", 1).await.unwrap();
+        put(&w, "b", b"damaged", &content(1000, 1)).await;
+        put(&w, "b", b"good", b"good").await;
+        w.close_for_test();
+    });
+    let file = &segments(dir)[0];
+    let mut log = std::fs::read(file).unwrap();
+    let at = log.windows(7).position(|w| w == b"damaged").unwrap() + 200;
+    log[at] ^= 1;
+    std::fs::write(file, log).unwrap();
+    assert!(matches!(
+        Store::rebuild_index(options(dir)),
+        Err(Error::Corrupt { .. })
+    ));
+    with_store(dir, async |w| {
+        assert_eq!(get(&w, "b", b"good").await.unwrap(), b"good");
+    });
+}
+
+/// Someone may store a log of AFS in AFS, or try to fool the recovery.
+#[test]
+fn content_that_looks_like_a_record_is_not_taken_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let mut data = vec![];
+    for shift in 0..8 {
+        let op = record::tests::put(b"inner", 0);
+        record::encode(&mut data, 1, u64::MAX, u32::MAX, &op, b"");
+        data.extend(vec![b'.'; shift]);
+    }
+    with_store(dir, async |w| {
+        w.create_bucket("b", 1).await.unwrap();
+        put(&w, "b", b"good", b"good").await;
+        put(&w, "b", b"outer", &data).await;
+    });
+    // The write of the last record was cut short, and its start never came.
+    let file = &segments(dir)[0];
+    let mut log = std::fs::read(file).unwrap();
+    let at = log.windows(5).position(|w| w == b"outer").unwrap();
+    log[at] ^= 1;
+    std::fs::write(file, log).unwrap();
+    std::fs::remove_dir_all(dir.join("meta")).unwrap();
+    with_store(dir, async |w| {
+        assert_eq!(get(&w, "b", b"good").await.unwrap(), b"good");
+        assert_eq!(get(&w, "b", b"outer").await, None);
+    });
+}
+
+#[test]
+fn writes_go_on_while_a_bucket_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(Options {
+        workers: 4,
+        ..options(dir.path())
+    })
+    .unwrap();
+    let done = AtomicUsize::new(0);
+    on_four_workers(&store, async |w, i| {
+        let _ = w.create_bucket("b", 1).await;
+        put(&w, "b", &[i as u8], b"x").await;
+        if i == 0 {
+            while done.load(Ordering::Relaxed) < 3 {
+                let result = w.delete_bucket("b").await;
+                assert!(matches!(result, Err(Error::BucketNotEmpty)));
+            }
+            return;
+        }
+        let mut failed = 0;
+        for n in 0..100 {
+            let written = put_if(&w, "b", &[i as u8, n], b"x", |_| true).await;
+            failed += usize::from(written.is_err());
+            // With no write under way, a deletion gets further.
+            afs_io::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        done.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(failed, 0);
+    });
+}
+
+#[test]
+fn blob_id_used_again_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = index::Index::open(dir.path(), 1 << 20).unwrap();
+    let mut meta = record::tests::meta(5);
+    meta.blobs = vec![record::BlobRef { id: 7, size: 5 }];
+    let at = record::Location {
+        stream: 0,
+        segment: 0,
+        offset: 0,
+    };
+    let put = record::Op::Put {
+        bucket: 1,
+        key: b"k".to_vec(),
+        meta: meta.clone(),
+    };
+    let delete = record::Op::Delete {
+        bucket: 1,
+        key: b"k".to_vec(),
+    };
+    for (op, old, dead) in [
+        (&put, None, vec![]),
+        (&delete, Some(&meta), vec![7]),
+        (&put, None, vec![]),
+    ] {
+        let mut batch = rocksdb::WriteBatch::default();
+        index::apply(&mut batch, op, at, old);
+        index.write(batch).unwrap();
+        assert_eq!(index.dead_blobs().unwrap(), dead);
+    }
+}

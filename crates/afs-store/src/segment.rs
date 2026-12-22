@@ -1,6 +1,7 @@
 //! Log files. Each worker appends to its own stream of numbered segments.
 
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -44,19 +45,29 @@ fn header(stream: u16, segment: u32, generation: u32) -> Vec<u8> {
 }
 
 /// Creates a segment at its full size, durably.
-pub(crate) fn create(log_dir: &Path, stream: u16, segment: u32, size: u32) -> io::Result<()> {
+pub(crate) fn create(
+    log_dir: &Path,
+    stream: u16,
+    segment: u32,
+    generation: u32,
+    size: u32,
+) -> io::Result<()> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path(log_dir, stream, segment))?;
     fallocate(&file, FallocateFlags::empty(), 0, size.into())?;
-    file.write_all_at(&header(stream, segment, GENERATION), 0)?;
+    file.write_all_at(&header(stream, segment, generation), 0)?;
     file.sync_all()?;
     sync_dir(log_dir)
 }
 
-/// Segments are not reused yet, so all of them are of the first generation.
-pub(crate) const GENERATION: u32 = 1;
+/// Every segment gets a random generation, which all of its records repeat.
+/// Content that happens to look like a record, or is made to, is thus not
+/// taken for one when a torn write is examined.
+pub(crate) fn new_generation() -> u32 {
+    RandomState::new().hash_one(0) as u32
+}
 
 /// The generation in the header, or `None` if the header is damaged.
 pub(crate) fn read_generation(file: &File, stream: u16, segment: u32) -> io::Result<Option<u32>> {

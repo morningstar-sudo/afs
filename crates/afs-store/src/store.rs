@@ -18,7 +18,7 @@ use crate::index::{self, Index, ListPage, ListQuery};
 use crate::locks::KeyLocks;
 use crate::log::{Log, LogConfig};
 use crate::record::{BlobRef, Checksum, ETag, Entry, ObjectMeta, Op};
-use crate::recover::{Position, replay};
+use crate::recover::{Applied, StreamEnd, replay};
 use crate::{Error, blob, blocking, segment};
 
 /// Objects up to this size live in the log.
@@ -61,7 +61,7 @@ pub struct Store {
     options: Options,
     index: Arc<Index>,
     next_seq: Arc<AtomicU64>,
-    ends: BTreeMap<u16, Position>,
+    ends: BTreeMap<u16, StreamEnd>,
     /// The first blob number each worker may use.
     first_blob: u64,
     buckets: ArcSwap<Buckets>,
@@ -96,14 +96,12 @@ impl Drop for Closing {
 struct Writing(Arc<Bucket>);
 
 impl Writing {
-    fn begin(bucket: &Arc<Bucket>) -> Result<Writing, Error> {
-        bucket
-            .writers
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n >= 0).then_some(n + 1)
-            })
-            .map_err(|_| Error::NoSuchBucket)?;
-        Ok(Writing(bucket.clone()))
+    /// Returns `None` while the bucket is being deleted, and ever after.
+    fn begin(bucket: &Arc<Bucket>) -> Option<Writing> {
+        let more = |n| (n >= 0).then_some(n + 1);
+        let writers = &bucket.writers;
+        let result = writers.try_update(Ordering::AcqRel, Ordering::Acquire, more);
+        result.is_ok().then(|| Writing(bucket.clone()))
     }
 }
 
@@ -124,6 +122,13 @@ fn lock_dir(dir: &Path) -> Result<fs::File, Error> {
         Ok(()) => Ok(lock),
         Err(fs::TryLockError::WouldBlock) => Err(Error::Locked),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -150,23 +155,39 @@ impl Store {
     /// the index up to date with the log.
     pub fn open(options: Options) -> Result<Arc<Store>, Error> {
         let lock = lock_dir(&options.dir)?;
-        Self::open_locked(options, lock).map(Arc::new)
+        Self::open_locked(options, lock, "meta").map(Arc::new)
     }
 
     /// Makes the index anew from the log. Returns the number of buckets.
     pub fn rebuild_index(options: Options) -> Result<usize, Error> {
         let lock = lock_dir(&options.dir)?;
         check_format(&options.dir)?;
-        match fs::remove_dir_all(options.dir.join("meta")) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        let store = Self::open_locked(options, lock)?;
+        let [old, new, live] = ["meta.old", "meta.new", "meta"].map(|name| options.dir.join(name));
+        remove_dir(&old)?;
+        remove_dir(&new)?;
+        // The index in use stays until the new one is complete, as the log may
+        // turn out to be damaged.
+        let store = Self::open_locked(options, lock, "meta.new")?;
         store.close()?;
-        Ok(store.buckets.load().len())
+        let buckets = store.buckets.load().len();
+        let Store {
+            index,
+            options,
+            _lock,
+            ..
+        } = store;
+        drop(index);
+        // If this stops half way, the next start makes a new index.
+        if live.exists() {
+            fs::rename(&live, &old)?;
+        }
+        fs::rename(&new, &live)?;
+        segment::sync_dir(&options.dir)?;
+        remove_dir(&old)?;
+        Ok(buckets)
     }
 
-    fn open_locked(options: Options, lock: fs::File) -> Result<Store, Error> {
+    fn open_locked(options: Options, lock: fs::File, meta: &str) -> Result<Store, Error> {
         let dir = &options.dir;
         check_format(dir)?;
         let (log_dir, blob_dir) = (dir.join("log"), dir.join("blob"));
@@ -175,10 +196,9 @@ impl Store {
         segment::sync_dir(dir)?;
         blob::check_support(&blob_dir)?;
 
-        let index = Index::open(&dir.join("meta"), options.meta_cache)?;
-        let positions = index.positions()?;
-        let mut last_seq = positions.values().map(|p| p.1).max().unwrap_or(0);
-        let from = positions.iter().map(|(&s, p)| (s, p.0)).collect();
+        let index = Index::open(&dir.join(meta), options.meta_cache)?;
+        let from = index.positions()?;
+        let mut last_seq = from.values().map(|p| p.seq).max().unwrap_or(0);
         let mut replayed = false;
         let ends = replay(&log_dir, &from, options.segment_size, |r| {
             let old = match &r.op {
@@ -189,7 +209,12 @@ impl Store {
             };
             let mut batch = WriteBatch::default();
             index::apply(&mut batch, &r.op, r.data, old.as_ref().map(|e| &e.meta));
-            index::set_position(&mut batch, r.data.stream, r.end, r.seq);
+            let last = Applied {
+                end: r.end,
+                seq: r.seq,
+                len: r.len,
+            };
+            index::set_position(&mut batch, r.data.stream, last);
             last_seq = last_seq.max(r.seq);
             replayed = true;
             index.write(batch)
@@ -391,6 +416,11 @@ impl Object {
 }
 
 impl StoreWorker {
+    #[cfg(test)]
+    pub fn close_for_test(&self) {
+        self.store.close().unwrap();
+    }
+
     pub fn bucket(&self, name: &str) -> Option<Arc<Bucket>> {
         self.store.buckets.load().get(name).cloned()
     }
@@ -434,6 +464,11 @@ impl StoreWorker {
     pub async fn delete_bucket(&self, name: &str) -> Result<(), Error> {
         let guard = self.store.locks.lock(name.as_bytes()).await;
         let bucket = self.bucket(name).ok_or(Error::NoSuchBucket)?;
+        // Usually this settles it, without getting in the way of writes.
+        let (index, id) = (self.store.index.clone(), bucket.id);
+        if !blocking(move || index.is_empty_bucket(id)).await? {
+            return Err(Error::BucketNotEmpty);
+        }
         let mut tries = 0;
         while bucket
             .writers
@@ -466,6 +501,20 @@ impl StoreWorker {
         };
         self.log.append(op, &[], None, after).wait().await;
         Ok(())
+    }
+
+    /// Keeps the bucket from being deleted. Waits while that is being tried.
+    async fn begin_write(&self, bucket: &Arc<Bucket>) -> Result<Writing, Error> {
+        loop {
+            if let Some(writing) = Writing::begin(bucket) {
+                return Ok(writing);
+            }
+            let current = self.bucket(&bucket.name);
+            if current.is_none_or(|now| now.id != bucket.id) {
+                return Err(Error::NoSuchBucket);
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// Prepares for an object of `size` bytes.
@@ -538,7 +587,7 @@ impl StoreWorker {
 
         let object_key = index::object_key(bucket.id, key);
         let guard = self.store.locks.lock(&object_key).await;
-        let writing = Writing::begin(bucket)?;
+        let writing = self.begin_write(bucket).await?;
         let old = self.lookup(&object_key).await?.map(|e| e.meta);
         if !check(old.as_ref()) {
             return Err(Error::ConditionFailed);
@@ -572,7 +621,7 @@ impl StoreWorker {
     ) -> Result<bool, Error> {
         let object_key = index::object_key(bucket.id, key);
         let guard = self.store.locks.lock(&object_key).await;
-        let writing = Writing::begin(bucket)?;
+        let writing = self.begin_write(bucket).await?;
         let old = self.lookup(&object_key).await?.map(|e| e.meta);
         if !check(old.as_ref()) {
             return Err(Error::ConditionFailed);
