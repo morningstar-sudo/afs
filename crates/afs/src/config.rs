@@ -3,12 +3,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IoMode {
-    Auto,
-    Uring,
-    Epoll,
-}
+use afs_io::IoMode;
 
 pub struct Config {
     pub access_key: String,
