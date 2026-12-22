@@ -4,7 +4,7 @@ An S3-compatible object storage server in Rust, built for raw read and write
 speed: one worker per core, io_uring, and assembly for hot computation.
 
 On the same machine and with the same promises about what is on disk, it did 5
-times as many small PUTs per second as MinIO, and 2 to 3 times as many GETs. How
+times as many small PUTs per second as MinIO, and 1.7 to 3.2 times as many GETs. How
 that was measured, and where AFS does not win: [docs/benchmarks.md](docs/benchmarks.md).
 
 **Status: early development. Do not trust it with your only copy of anything.**
