@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-  build-essential pkg-config curl ca-certificates git python3-venv docker.io docker-buildx docker-compose-v2
+  build-essential clang libclang-dev pkg-config curl ca-certificates git python3-venv docker.io docker-buildx docker-compose-v2
 sudo usermod -aG docker "$USER"
 sudo systemctl enable --now docker
 
